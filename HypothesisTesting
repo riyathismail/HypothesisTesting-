@@ -1,0 +1,2307 @@
+# =============================================================================
+# 📊 Statistical Inference Teaching App
+# ✅ Levels 1–6 (with quizzes for Levels 2–5)
+# ✅ Download Report (PDF) + Download Data (CSV)
+# ✅ ⓘ tooltips for key technical terms (SE, α, p-value, power)
+# =============================================================================
+
+library(shiny)
+library(ggplot2)
+library(grid)
+
+# -------------------- UI helpers --------------------
+info_icon <- function(text) {
+  tags$span("\u24D8", title = text,
+            style = "cursor: help; margin-left:6px; font-weight:900;")
+}
+
+metric_card <- function(label, value, sub = NULL, icon = NULL) {
+  div(class = "metric-card",
+      div(class = "metric-label", tagList(label, if (!is.null(icon)) icon)),
+      div(class = "metric-value", value),
+      if (!is.null(sub)) div(class = "metric-sub", sub)
+  )
+}
+
+parse_raw_numbers <- function(txt) {
+  nums <- suppressWarnings(as.numeric(unlist(strsplit(gsub("[\n;]", " ", txt), "[, ]+"))))
+  nums <- nums[!is.na(nums)]
+  nums
+}
+
+# -------------------- Data generation for L1-L2 (concept population) --------------------
+make_population <- function(N, mu, sigma, shape) {
+  sigma <- max(1e-9, sigma)
+  
+  x <- switch(
+    shape,
+    "Normal"  = rnorm(N, mean = 0, sd = 1),
+    "Uniform" = runif(N, min = -sqrt(3), max = sqrt(3)),   # mean 0, sd 1
+    "Skewed"  = {
+      z <- rlnorm(N, meanlog = 0, sdlog = 0.6)
+      (z - mean(z)) / sd(z)
+    }
+  )
+  mu + sigma * x
+}
+
+plot_population <- function(pop, mu_true) {
+  df <- data.frame(x = pop)
+  ggplot(df, aes(x)) +
+    geom_histogram(bins = 40) +
+    geom_vline(xintercept = mu_true, linetype = "dashed", linewidth = 1) +
+    labs(
+      title = "Population distribution (concept)",
+      subtitle = "Dashed line = population mean (μ)",
+      x = "Population values",
+      y = "Count"
+    ) +
+    theme_minimal(base_size = 13)
+}
+
+plot_sampling_dist <- function(xbars, mu_true, last_xbar = NA_real_) {
+  df <- data.frame(xbar = xbars)
+  p <- ggplot(df, aes(xbar)) +
+    geom_histogram(bins = 30) +
+    geom_vline(xintercept = mu_true, linetype = "dashed", linewidth = 1) +
+    labs(
+      title = "Sampling distribution of the sample mean (x̄)",
+      subtitle = "Dashed line = μ, red line = newest x̄",
+      x = "Sample means (x̄)",
+      y = "Count"
+    ) +
+    theme_minimal(base_size = 13)
+  
+  if (!is.na(last_xbar)) p <- p + geom_vline(xintercept = last_xbar, color = "red", linewidth = 1)
+  p
+}
+
+plot_xbar_dots <- function(xbars) {
+  df <- data.frame(xbar = xbars, y = 0, last = FALSE)
+  if (nrow(df) > 0) df$last[nrow(df)] <- TRUE
+  
+  ggplot(df, aes(x = xbar, y = y)) +
+    geom_point(color = "grey30", alpha = 0.35, size = 1.7) +
+    geom_point(data = df[df$last, , drop = FALSE], color = "red", size = 3) +
+    labs(
+      title = "All sample means (dots)",
+      subtitle = "Newest x̄ is red",
+      x = "x̄",
+      y = NULL
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      panel.grid.major.y = element_blank(),
+      panel.grid.minor.y = element_blank(),
+      plot.title = element_text(size = 12, face = "bold")
+    )
+}
+
+plot_se_vs_n <- function(sigma, n_now, n_max = 500) {
+  n <- 5:n_max
+  se <- sigma / sqrt(n)
+  df <- data.frame(n = n, se = se)
+  se_now <- sigma / sqrt(n_now)
+  
+  ggplot(df, aes(n, se)) +
+    geom_line(linewidth = 1) +
+    geom_vline(xintercept = n_now, linetype = "dashed") +
+    geom_point(aes(x = n_now, y = se_now), size = 2) +
+    labs(
+      title = "Standard error decreases as sample size increases",
+      subtitle = "Dashed line marks your current n",
+      x = "Sample size (n)",
+      y = "Standard error (SE = σ/√n)"
+    ) +
+    theme_minimal(base_size = 13)
+}
+
+# ----- Level 2 plots -----
+plot_hit_miss_xbar <- function(df_xbar, mu_true, k, se) {
+  lower <- mu_true - k * se
+  upper <- mu_true + k * se
+  
+  ggplot(df_xbar, aes(x = xbar, y = 0)) +
+    geom_vline(xintercept = mu_true, linetype = "dashed", linewidth = 1) +
+    geom_vline(xintercept = lower, linetype = "dotted", linewidth = 1) +
+    geom_vline(xintercept = upper, linetype = "dotted", linewidth = 1) +
+    geom_point(aes(alpha = inside), size = 2, color = "grey30") +
+    geom_point(data = df_xbar[df_xbar$inside, , drop = FALSE], size = 2.4, color = "forestgreen") +
+    labs(
+      title = "Hit-or-miss: which x̄ values are close to μ?",
+      subtitle = "Dashed = μ, dotted = μ ± k·SE, green dots = inside range",
+      x = "Sample means (x̄)",
+      y = NULL
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      panel.grid.major.y = element_blank(),
+      panel.grid.minor.y = element_blank()
+    )
+}
+
+plot_intervals <- function(df_int, mu_true) {
+  ggplot(df_int, aes(y = idx)) +
+    geom_vline(xintercept = mu_true, linetype = "dashed", linewidth = 1) +
+    geom_segment(aes(x = lower, xend = upper, yend = idx, color = contains), linewidth = 1) +
+    scale_color_manual(values = c(`TRUE` = "forestgreen", `FALSE` = "firebrick")) +
+    labs(
+      title = "Intervals around x̄: do they capture μ?",
+      subtitle = "Green = interval contains μ, red = misses μ (dashed line)",
+      x = "Value",
+      y = "Interval index"
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(legend.position = "none")
+}
+
+plot_coverage_curve <- function(k_now, cov_emp, n_now, shape_now) {
+  kgrid <- seq(0.1, 3.5, by = 0.05)
+  cov_norm <- 2 * pnorm(kgrid) - 1
+  df <- data.frame(k = kgrid, cov = cov_norm)
+  
+  ggplot(df, aes(k, cov)) +
+    geom_line(linewidth = 1) +
+    geom_point(aes(x = k_now, y = cov_emp), size = 2) +
+    labs(
+      title = "Coverage vs interval width (k × SE)",
+      subtitle = paste0("Line = Normal-approx guide (CLT). Point = your empirical coverage.  (n=", n_now, ", shape=", shape_now, ")"),
+      x = "k (half-width in SE units)",
+      y = "Coverage (proportion capturing μ)"
+    ) +
+    theme_minimal(base_size = 12) +
+    ylim(0, 1)
+}
+
+# ----- Level 3 plots -----
+plot_ci_distribution <- function(method, conf, df = NULL) {
+  alpha <- 1 - conf
+  if (method == "z") {
+    crit <- qnorm(1 - alpha/2)
+    x <- seq(-4, 4, length.out = 600)
+    y <- dnorm(x)
+    region <- data.frame(x = x, y = y, inside = (x >= -crit & x <= crit))
+    ggplot(region, aes(x, y)) +
+      geom_line(linewidth = 1) +
+      geom_area(data = subset(region, inside), aes(x, y), alpha = 0.25) +
+      geom_vline(xintercept = c(-crit, crit), linetype = "dashed", linewidth = 1) +
+      labs(
+        title = "z distribution (standard normal)",
+        subtitle = paste0(round(conf*100), "% central area (two-sided)"),
+        x = "z",
+        y = "Density"
+      ) +
+      theme_minimal(base_size = 12)
+  } else {
+    crit <- qt(1 - alpha/2, df = df)
+    x <- seq(-4, 4, length.out = 600)
+    y <- dt(x, df = df)
+    region <- data.frame(x = x, y = y, inside = (x >= -crit & x <= crit))
+    ggplot(region, aes(x, y)) +
+      geom_line(linewidth = 1) +
+      geom_area(data = subset(region, inside), aes(x, y), alpha = 0.25) +
+      geom_vline(xintercept = c(-crit, crit), linetype = "dashed", linewidth = 1) +
+      labs(
+        title = paste0("t distribution (df = ", df, ")"),
+        subtitle = paste0(round(conf*100), "% central area (two-sided)"),
+        x = "t",
+        y = "Density"
+      ) +
+      theme_minimal(base_size = 12)
+  }
+}
+
+plot_ci_numberline <- function(xbar, lower, upper) {
+  df <- data.frame(xbar = xbar, lower = lower, upper = upper)
+  ggplot(df) +
+    geom_segment(aes(x = lower, xend = upper, y = 0, yend = 0), linewidth = 1) +
+    geom_point(aes(x = xbar, y = 0), size = 3) +
+    labs(
+      title = "Confidence interval on a number line",
+      subtitle = "Dot = x̄ (point estimate), line = interval",
+      x = "Value",
+      y = NULL
+    ) +
+    theme_minimal(base_size = 12) +
+    theme(
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      panel.grid.major.y = element_blank(),
+      panel.grid.minor.y = element_blank()
+    )
+}
+
+plot_z_vs_t_overlay <- function(df) {
+  x <- seq(-4, 4, length.out = 600)
+  d1 <- data.frame(x = x, density = dnorm(x), dist = "Normal (z)")
+  d2 <- data.frame(x = x, density = dt(x, df = df), dist = paste0("t (df=", df, ")"))
+  dd <- rbind(d1, d2)
+  
+  ggplot(dd, aes(x, density, linetype = dist)) +
+    geom_line(linewidth = 1) +
+    labs(
+      title = "z vs t (why t is used when σ is unknown)",
+      subtitle = "t has heavier tails (especially when n is small)",
+      x = "Value",
+      y = "Density"
+    ) +
+    theme_minimal(base_size = 12)
+}
+
+# ----- Level 4/5 plot -----
+plot_ht_distribution <- function(method, df, stat, alpha, alternative, crit_left, crit_right) {
+  max_ref <- max(abs(stat), abs(crit_left), abs(crit_right), 3.5, na.rm = TRUE)
+  x <- seq(-max_ref - 0.5, max_ref + 0.5, length.out = 800)
+  dens <- if (method == "z") dnorm(x) else dt(x, df = df)
+  base <- data.frame(x = x, y = dens)
+  
+  reject_mask <- rep(FALSE, length(x))
+  if (alternative == "two.sided") {
+    reject_mask <- (x <= crit_left) | (x >= crit_right)
+  } else if (alternative == "greater") {
+    reject_mask <- (x >= crit_right)
+  } else {
+    reject_mask <- (x <= crit_left)
+  }
+  rej <- data.frame(x = x, y = dens, in_reject = reject_mask)
+  
+  pv_mask <- rep(FALSE, length(x))
+  if (alternative == "two.sided") {
+    pv_mask <- (x <= -abs(stat)) | (x >= abs(stat))
+  } else if (alternative == "greater") {
+    pv_mask <- (x >= stat)
+  } else {
+    pv_mask <- (x <= stat)
+  }
+  pv <- data.frame(x = x, y = dens, in_p = pv_mask)
+  
+  title_txt <- if (method == "z") "Null distribution (z)" else paste0("Null distribution (t, df=", df, ")")
+  alt_txt <- switch(alternative,
+                    "two.sided" = "Two-tailed test",
+                    "greater"   = "Right-tailed test",
+                    "less"      = "Left-tailed test")
+  
+  p <- ggplot(base, aes(x, y)) +
+    geom_line(linewidth = 1) +
+    geom_area(data = subset(rej, in_reject), aes(x, y), fill = "firebrick", alpha = 0.20) +
+    geom_area(data = subset(pv, in_p), aes(x, y), fill = "dodgerblue3", alpha = 0.20) +
+    geom_vline(xintercept = stat, color = "dodgerblue4", linewidth = 1) +
+    labs(
+      title = title_txt,
+      subtitle = paste0(alt_txt, " | Red = rejection region(s) (α) | Blue = p-value area"),
+      x = if (method == "z") "z" else "t",
+      y = "Density"
+    ) +
+    theme_minimal(base_size = 12)
+  
+  if (alternative == "two.sided") {
+    p <- p + geom_vline(xintercept = c(crit_left, crit_right), linetype = "dashed", color = "firebrick4", linewidth = 1)
+  } else if (alternative == "greater") {
+    p <- p + geom_vline(xintercept = crit_right, linetype = "dashed", color = "firebrick4", linewidth = 1)
+  } else {
+    p <- p + geom_vline(xintercept = crit_left, linetype = "dashed", color = "firebrick4", linewidth = 1)
+  }
+  p
+}
+
+# -------------------- reusable HT computation (Levels 4 + 5) --------------------
+compute_test <- function(xbar, s, n, mu0, alpha, alternative, sigma_known, sigma = NULL) {
+  
+  method <- ifelse(sigma_known, "z", "t")
+  
+  if (method == "z") {
+    sigma <- max(1e-9, sigma)
+    se <- sigma / sqrt(n)
+    df <- NA_integer_
+    stat <- (xbar - mu0) / se
+    
+    if (alternative == "two.sided") pval <- 2 * (1 - pnorm(abs(stat)))
+    if (alternative == "greater")   pval <- 1 - pnorm(stat)
+    if (alternative == "less")      pval <- pnorm(stat)
+    
+    if (alternative == "two.sided") {
+      crit_right <- qnorm(1 - alpha/2); crit_left <- -crit_right
+    } else if (alternative == "greater") {
+      crit_right <- qnorm(1 - alpha); crit_left <- NA_real_
+    } else {
+      crit_left <- qnorm(alpha); crit_right <- NA_real_
+    }
+    
+  } else {
+    se <- max(1e-9, s) / sqrt(n)
+    df <- n - 1
+    stat <- (xbar - mu0) / se
+    
+    if (alternative == "two.sided") pval <- 2 * (1 - pt(abs(stat), df = df))
+    if (alternative == "greater")   pval <- 1 - pt(stat, df = df)
+    if (alternative == "less")      pval <- pt(stat, df = df)
+    
+    if (alternative == "two.sided") {
+      crit_right <- qt(1 - alpha/2, df = df); crit_left <- -crit_right
+    } else if (alternative == "greater") {
+      crit_right <- qt(1 - alpha, df = df); crit_left <- NA_real_
+    } else {
+      crit_left <- qt(alpha, df = df); crit_right <- NA_real_
+    }
+  }
+  
+  reject_p <- (pval < alpha)
+  
+  reject_cv <- FALSE
+  if (alternative == "two.sided") reject_cv <- (abs(stat) > crit_right)
+  if (alternative == "greater")   reject_cv <- (stat > crit_right)
+  if (alternative == "less")      reject_cv <- (stat < crit_left)
+  
+  list(
+    method = method, df = df,
+    se = se, stat = stat, pval = pval,
+    crit_left = crit_left, crit_right = crit_right,
+    reject_p = reject_p, reject_cv = reject_cv
+  )
+}
+
+# -------------------- CI computation (Level 3 + Level 5 equivalence) --------------------
+compute_ci <- function(xbar, s, n, conf, sigma_known, sigma = NULL) {
+  alpha <- 1 - conf
+  method <- ifelse(sigma_known, "z", "t")
+  if (method == "z") {
+    sigma <- max(1e-9, sigma)
+    se <- sigma / sqrt(n)
+    crit <- qnorm(1 - alpha/2)
+    df <- NA_integer_
+  } else {
+    se <- max(1e-9, s) / sqrt(n)
+    df <- n - 1
+    crit <- qt(1 - alpha/2, df = df)
+  }
+  me <- crit * se
+  list(method = method, df = df, se = se, crit = crit, me = me, lower = xbar - me, upper = xbar + me)
+}
+
+# =============================================================================
+# Level 6: Power/Errors (z-approx teaching)
+# =============================================================================
+crit_values_z <- function(alpha, alternative) {
+  if (alternative == "two.sided") {
+    c <- qnorm(1 - alpha/2)
+    list(crit_left = -c, crit_right = c)
+  } else if (alternative == "greater") {
+    list(crit_left = NA_real_, crit_right = qnorm(1 - alpha))
+  } else {
+    list(crit_left = qnorm(alpha), crit_right = NA_real_)
+  }
+}
+
+beta_from_delta <- function(delta, alpha, alternative) {
+  cv <- crit_values_z(alpha, alternative)
+  cl <- cv$crit_left; cr <- cv$crit_right
+  
+  if (alternative == "two.sided") {
+    c <- cr
+    pnorm(c - delta) - pnorm(-c - delta)
+  } else if (alternative == "greater") {
+    pnorm(cr - delta)
+  } else {
+    1 - pnorm(cl - delta)
+  }
+}
+
+plot_power_overlap <- function(delta, alpha, alternative) {
+  cv <- crit_values_z(alpha, alternative)
+  cl <- cv$crit_left; cr <- cv$crit_right
+  
+  x_min <- min(-5, delta - 5)
+  x_max <- max(5,  delta + 5)
+  x <- seq(x_min, x_max, length.out = 1000)
+  
+  df0 <- data.frame(x = x, y = dnorm(x))
+  df1 <- data.frame(x = x, y = dnorm(x, mean = delta))
+  
+  reject0 <- rep(FALSE, length(x))
+  nonrej1 <- rep(FALSE, length(x))
+  rej1 <- rep(FALSE, length(x))
+  
+  if (alternative == "two.sided") {
+    reject0 <- (x <= cl) | (x >= cr)
+    nonrej1 <- (x > cl) & (x < cr)
+    rej1    <- (x <= cl) | (x >= cr)
+  } else if (alternative == "greater") {
+    reject0 <- (x >= cr)
+    nonrej1 <- (x <= cr)
+    rej1    <- (x >= cr)
+  } else {
+    reject0 <- (x <= cl)
+    nonrej1 <- (x >= cl)
+    rej1    <- (x <= cl)
+  }
+  
+  alt_txt <- switch(alternative,
+                    "two.sided" = "Two-tailed",
+                    "greater"   = "Right-tailed",
+                    "less"      = "Left-tailed")
+  
+  ggplot() +
+    geom_line(data = df0, aes(x, y), linewidth = 1) +
+    geom_line(data = df1, aes(x, y), linewidth = 1, linetype = "dashed") +
+    geom_area(data = df0[reject0, , drop = FALSE], aes(x, y), fill = "firebrick", alpha = 0.20) +
+    geom_area(data = df1[nonrej1, , drop = FALSE], aes(x, y), fill = "goldenrod", alpha = 0.25) +
+    geom_area(data = df1[rej1, , drop = FALSE], aes(x, y), fill = "forestgreen", alpha = 0.12) +
+    labs(
+      title = "Type I error (α), Type II error (β), and Power (1−β)",
+      subtitle = paste0(alt_txt, " | Solid = H0 (N(0,1)), Dashed = H1 (N(δ,1))"),
+      x = "Test statistic scale (z units)",
+      y = "Density"
+    ) +
+    theme_minimal(base_size = 12) +
+    {
+      if (alternative == "two.sided") {
+        geom_vline(xintercept = c(cl, cr), linetype = "dashed", linewidth = 1)
+      } else if (alternative == "greater") {
+        geom_vline(xintercept = cr, linetype = "dashed", linewidth = 1)
+      } else {
+        geom_vline(xintercept = cl, linetype = "dashed", linewidth = 1)
+      }
+    }
+}
+
+plot_power_curve <- function(mu0, mu1, sigma, alpha, alternative, n_now, n_max = 400) {
+  sigma <- max(1e-9, sigma)
+  effect <- (mu1 - mu0)
+  n_grid <- seq(5, n_max, by = 5)
+  delta_grid <- effect * sqrt(n_grid) / sigma
+  beta_grid <- sapply(delta_grid, beta_from_delta, alpha = alpha, alternative = alternative)
+  power_grid <- 1 - beta_grid
+  df <- data.frame(n = n_grid, power = power_grid)
+  
+  delta_now <- effect * sqrt(n_now) / sigma
+  power_now <- 1 - beta_from_delta(delta_now, alpha = alpha, alternative = alternative)
+  
+  ggplot(df, aes(n, power)) +
+    geom_line(linewidth = 1) +
+    geom_point(aes(x = n_now, y = power_now), size = 2) +
+    geom_hline(yintercept = 0.80, linetype = "dotted") +
+    labs(
+      title = "Power curve (how power changes with sample size)",
+      subtitle = "Dot = your current n | dotted line = 0.80 (common target)",
+      x = "Sample size (n)",
+      y = "Power (1 − β)"
+    ) +
+    theme_minimal(base_size = 12) +
+    ylim(0, 1)
+}
+
+required_n_for_power <- function(mu0, mu1, sigma, alpha, alternative, power_target) {
+  sigma <- max(1e-9, sigma)
+  effect <- abs(mu1 - mu0)
+  if (effect <= 1e-12) return(Inf)
+  
+  z_power <- qnorm(power_target)
+  z_alpha <- if (alternative == "two.sided") qnorm(1 - alpha/2) else qnorm(1 - alpha)
+  
+  n_req <- ((z_alpha + z_power) * sigma / effect)^2
+  ceiling(n_req)
+}
+
+# =============================================================================
+# PDF report helper
+# =============================================================================
+pdf_text_page <- function(title, lines) {
+  grid.newpage()
+  grid.text(title, x = 0.5, y = 0.95, gp = gpar(fontsize = 16, fontface = "bold"))
+  y <- 0.90
+  for (ln in lines) {
+    y <- y - 0.035
+    grid.text(ln, x = 0.06, y = y, just = "left", gp = gpar(fontsize = 11))
+  }
+}
+
+# =============================================================================
+# UI
+# =============================================================================
+ui <- fluidPage(
+  tags$head(
+    tags$style(HTML("
+      :root { --primary:#667eea; --secondary:#764ba2; }
+      body { padding-bottom: 90px; }
+      .header {
+        background: linear-gradient(135deg, var(--primary) 0%, var(--secondary) 100%);
+        padding: 24px; color: white; margin-bottom: 18px;
+        box-shadow: 0 4px 6px rgba(0,0,0,0.12);
+      }
+      .level-badge {
+        display:inline-block; padding:6px 14px; border-radius: 18px;
+        font-weight: 900; font-size: 12px; margin-right: 10px; color: white;
+      }
+      .level-1 { background:#28a745; }
+      .level-2 { background:#17a2b8; }
+      .level-3 { background:#ffc107; color:#000; }
+      .level-4 { background:#fd7e14; }
+      .level-5 { background:#dc3545; }
+      .level-6 { background:#6f42c1; }
+
+      .difficulty {
+        display:inline-block; padding:4px 10px; border-radius: 14px;
+        font-size: 12px; font-weight: 900; margin-left: 8px;
+        background: #f1f3f5; color: #333;
+      }
+      .teaching-box {
+        background: #f8f9fa;
+        border-left: 4px solid var(--primary);
+        padding: 14px; margin: 14px 0; border-radius: 6px;
+      }
+      .teaching-box h4, .teaching-box h5 { color: var(--primary); margin-top: 0; font-weight: 900; }
+      .plot-container {
+        background: white; padding: 16px; border-radius: 10px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.08); margin: 16px 0;
+      }
+      .metric-card {
+        background: linear-gradient(135deg, var(--primary) 0%, var(--secondary) 100%);
+        color: white; padding: 14px; border-radius: 10px; text-align: center;
+        margin: 10px 0; box-shadow: 0 4px 6px rgba(0,0,0,0.18);
+      }
+      .metric-label { font-size: 12px; opacity: 0.95; text-transform: uppercase; letter-spacing: 1px; }
+      .metric-value { font-size: 24px; font-weight: 900; margin-top: 6px; }
+      .metric-sub { font-size: 11px; opacity: 0.85; margin-top: 4px; }
+      .quiz-correct {
+        background: #d4edda; border: 1px solid #c3e6cb; color: #155724;
+        padding: 10px; border-radius: 6px; margin-top: 10px;
+      }
+      .quiz-incorrect {
+        background: #f8d7da; border: 1px solid #f5c6cb; color: #721c24;
+        padding: 10px; border-radius: 6px; margin-top: 10px;
+      }
+      .app-footer {
+        position: fixed; bottom: 0; left: 0; right: 0;
+        background: linear-gradient(135deg, var(--primary) 0%, var(--secondary) 100%);
+        color: white; padding: 10px 18px; box-shadow: 0 -2px 10px rgba(0,0,0,0.15);
+        z-index: 1000; font-size: 12px;
+      }
+      .footer-content { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+      @media (max-width: 768px) {
+        .footer-content { flex-direction: column; text-align:center; }
+        body { padding-bottom: 130px; }
+      }
+    "))
+  ),
+  
+  div(class = "header",
+      h1("📊 Statistical Inference Teaching App", style = "margin:0; font-weight: 900;"),
+      h4("Progressive learning: Level 1 → 2 → 3 → 4 → 5 → 6",
+         style="margin: 10px 0 0 0; opacity: 0.95; font-weight: 400;")
+  ),
+  
+  sidebarLayout(
+    sidebarPanel(
+      width = 3,
+      h4("🎛️ Controls"),
+      
+      selectInput(
+        "level", "Select Level:",
+        choices = c(
+          "Level 1: Mean & Variability"            = "L1",
+          "Level 2: Point vs Interval"             = "L2",
+          "Level 3: Confidence Interval"           = "L3",
+          "Level 4: HT Concept & Setup"            = "L4",
+          "Level 5: HT Complete Procedure"         = "L5",
+          "Level 6: Errors, Power & Sample Size"   = "L6"
+        ),
+        selected = "L1"
+      ),
+      hr(),
+      
+      # ----------------------------
+      # LEVEL 1-2 controls (population demo)
+      # ----------------------------
+      conditionalPanel(
+        condition = "input.level == 'L1' || input.level == 'L2'",
+        h5("Population (concept)"),
+        numericInput("mu", "Population mean (μ):", value = 100),
+        numericInput("sigma", tagList("Population SD (σ):", info_icon("σ is the population standard deviation (spread of individual values).")),
+                     value = 15, min = 0.0001),
+        selectInput("shape", "Distribution shape:", choices = c("Normal", "Uniform", "Skewed"), selected = "Normal"),
+        sliderInput("Npop", "Population size (for display):", min = 2000, max = 50000, value = 15000, step = 1000),
+        hr(),
+        h5("Sampling"),
+        sliderInput("n", "Sample size (n):", min = 5, max = 500, value = 20, step = 1)
+      ),
+      
+      # --- Level 1 controls ---
+      conditionalPanel(
+        condition = "input.level == 'L1'",
+        fluidRow(
+          column(4, actionButton("draw1", "Draw 1", class = "btn-primary")),
+          column(4, actionButton("draw10", "Draw 10", class = "btn-info")),
+          column(4, actionButton("draw100", "Draw 100", class = "btn-success"))
+        ),
+        actionButton("reset_L1", "Reset Level 1", class = "btn-warning"),
+        hr(),
+        tags$small("Tip: Changing n resets Level 1 samples.")
+      ),
+      
+      # --- Level 2 controls ---
+      conditionalPanel(
+        condition = "input.level == 'L2'",
+        h5("Interval idea (no CI formula yet)"),
+        sliderInput("k_width", tagList("Half-width = k × SE (k):", info_icon("SE is the standard error (typical spread of x̄ across samples).")),
+                    min = 0.5, max = 3.5, value = 2.0, step = 0.1),
+        sliderInput("B", "How many samples/intervals to generate:", min = 20, max = 300, value = 100, step = 10),
+        fluidRow(
+          column(6, actionButton("gen_L2", "Generate", class = "btn-primary")),
+          column(6, actionButton("reset_L2", "Reset Level 2", class = "btn-warning"))
+        ),
+        hr(),
+        tags$small("Meaning: We build intervals like x̄ ± k·SE and count how many capture μ.")
+      ),
+      
+      # ----------------------------
+      # LEVEL 3 controls (CI)
+      # ----------------------------
+      conditionalPanel(
+        condition = "input.level == 'L3'",
+        h5("Data input"),
+        radioButtons(
+          "L3_input_mode", "Choose:",
+          choices = c("Enter summary statistics" = "summary",
+                      "Enter raw data (numbers)" = "raw",
+                      "Use example scenario" = "example"),
+          selected = "summary"
+        ),
+        conditionalPanel(
+          condition = "input.L3_input_mode == 'summary'",
+          numericInput("xbar_in", "Sample mean (x̄):", value = 72),
+          numericInput("s_in", "Sample SD (s):", value = 12, min = 0.0001),
+          sliderInput("n_in", "Sample size (n):", min = 5, max = 500, value = 50, step = 1)
+        ),
+        conditionalPanel(
+          condition = "input.L3_input_mode == 'raw'",
+          tags$small("Enter numbers separated by comma or space (e.g., 10, 12, 9, 11)."),
+          textAreaInput("raw_data", "Raw data:", value = "70, 74, 71, 73, 69, 75, 72, 70", height = "110px")
+        ),
+        conditionalPanel(
+          condition = "input.L3_input_mode == 'example'",
+          selectInput("L3_example", "Choose a business example:",
+                      choices = c("Retail: transaction value" = "retail",
+                                  "Marketing: satisfaction score" = "marketing",
+                                  "Quality control: product weight" = "qc"))
+        ),
+        hr(),
+        h5("CI settings"),
+        selectInput("conf_level", "Confidence level:",
+                    choices = c("90%" = 0.90, "95%" = 0.95, "99%" = 0.99),
+                    selected = 0.95),
+        radioButtons(
+          "sigma_known", "Is population σ known?",
+          choices = c("No (typical) → use t" = "no",
+                      "Yes (rare) → use z" = "yes"),
+          selected = "no"
+        ),
+        conditionalPanel(
+          condition = "input.sigma_known == 'yes'",
+          numericInput("sigma_in", "Population SD (σ):", value = 12, min = 0.0001)
+        ),
+        actionButton("calc_ci", "Calculate CI", class = "btn-primary"),
+        actionButton("reset_L3", "Reset Level 3", class = "btn-warning")
+      ),
+      
+      # ----------------------------
+      # LEVEL 4 controls (HT Concept)
+      # ----------------------------
+      conditionalPanel(
+        condition = "input.level == 'L4'",
+        h5("Data input"),
+        radioButtons(
+          "L4_input_mode", "Choose:",
+          choices = c("Enter summary statistics" = "summary",
+                      "Enter raw data (numbers)" = "raw",
+                      "Use example scenario" = "example"),
+          selected = "summary"
+        ),
+        conditionalPanel(
+          condition = "input.L4_input_mode == 'summary'",
+          numericInput("xbar4_in", "Sample mean (x̄):", value = 72),
+          numericInput("s4_in", "Sample SD (s):", value = 12, min = 0.0001),
+          sliderInput("n4_in", "Sample size (n):", min = 5, max = 500, value = 50, step = 1)
+        ),
+        conditionalPanel(
+          condition = "input.L4_input_mode == 'raw'",
+          tags$small("Enter numbers separated by comma or space."),
+          textAreaInput("raw4_data", "Raw data:", value = "70, 74, 71, 73, 69, 75, 72, 70", height = "110px")
+        ),
+        conditionalPanel(
+          condition = "input.L4_input_mode == 'example'",
+          selectInput("L4_example", "Choose a business example:",
+                      choices = c(
+                        "Marketing: spend increased?" = "mkt_up",
+                        "Operations: delivery time changed?" = "ops_diff",
+                        "Quality: part length too high?" = "qc_high"
+                      ))
+        ),
+        hr(),
+        h5("Hypothesis setup"),
+        numericInput("mu0", "Claimed mean (μ₀):", value = 75),
+        selectInput("alt", "Alternative hypothesis (H₁):",
+                    choices = c("μ ≠ μ₀ (two-tailed)" = "two.sided",
+                                "μ > μ₀ (right-tailed)" = "greater",
+                                "μ < μ₀ (left-tailed)" = "less"),
+                    selected = "two.sided"),
+        selectInput("alpha", tagList("Significance level (α):", info_icon("α is the probability of Type I error: rejecting H₀ when H₀ is true.")),
+                    choices = c("0.10" = 0.10, "0.05" = 0.05, "0.01" = 0.01),
+                    selected = 0.05),
+        hr(),
+        h5("z or t?"),
+        radioButtons(
+          "sigma_known4", "Is population σ known?",
+          choices = c("No (typical) → use t" = "no",
+                      "Yes (rare) → use z" = "yes"),
+          selected = "no"
+        ),
+        conditionalPanel(
+          condition = "input.sigma_known4 == 'yes'",
+          numericInput("sigma4_in", "Population SD (σ):", value = 12, min = 0.0001)
+        ),
+        actionButton("calc_ht", "Run Test (concept demo)", class = "btn-primary"),
+        actionButton("reset_L4", "Reset Level 4", class = "btn-warning")
+      ),
+      
+      # ----------------------------
+      # LEVEL 5 controls (HT Complete)
+      # ----------------------------
+      conditionalPanel(
+        condition = "input.level == 'L5'",
+        h5("Data input"),
+        radioButtons(
+          "L5_input_mode", "Choose:",
+          choices = c("Enter summary statistics" = "summary",
+                      "Enter raw data (numbers)" = "raw",
+                      "Use example scenario" = "example"),
+          selected = "summary"
+        ),
+        conditionalPanel(
+          condition = "input.L5_input_mode == 'summary'",
+          numericInput("xbar5_in", "Sample mean (x̄):", value = 72),
+          numericInput("s5_in", "Sample SD (s):", value = 12, min = 0.0001),
+          sliderInput("n5_in", "Sample size (n):", min = 5, max = 500, value = 50, step = 1)
+        ),
+        conditionalPanel(
+          condition = "input.L5_input_mode == 'raw'",
+          tags$small("Enter numbers separated by comma or space."),
+          textAreaInput("raw5_data", "Raw data:", value = "70, 74, 71, 73, 69, 75, 72, 70", height = "110px")
+        ),
+        conditionalPanel(
+          condition = "input.L5_input_mode == 'example'",
+          selectInput("L5_example", "Choose a business example:",
+                      choices = c(
+                        "Retail: average transaction differs from $75?" = "retail75",
+                        "Quality: mean weight meets 500g?"              = "qc500",
+                        "Operations: delivery time improved (< 3)?"     = "ops3"
+                      ))
+        ),
+        hr(),
+        h5("Hypothesis setup (complete test)"),
+        numericInput("mu05", "Claimed mean (μ₀):", value = 75),
+        selectInput("alt5", "Alternative (H₁):",
+                    choices = c("μ ≠ μ₀ (two-tailed)" = "two.sided",
+                                "μ > μ₀ (right-tailed)" = "greater",
+                                "μ < μ₀ (left-tailed)" = "less"),
+                    selected = "two.sided"),
+        selectInput("alpha5", tagList("Significance level (α):", info_icon("α controls Type I error (false alarm).")),
+                    choices = c("0.10" = 0.10, "0.05" = 0.05, "0.01" = 0.01),
+                    selected = 0.05),
+        hr(),
+        h5("z or t?"),
+        radioButtons(
+          "sigma_known5", "Is population σ known?",
+          choices = c("No (typical) → use t" = "no",
+                      "Yes (rare) → use z" = "yes"),
+          selected = "no"
+        ),
+        conditionalPanel(
+          condition = "input.sigma_known5 == 'yes'",
+          numericInput("sigma5_in", "Population SD (σ):", value = 12, min = 0.0001)
+        ),
+        checkboxInput("show_ci_equiv", "Show CI equivalence (two-sided only)", value = TRUE),
+        actionButton("calc_ht5", "Run Full Test", class = "btn-danger"),
+        actionButton("reset_L5", "Reset Level 5", class = "btn-warning")
+      ),
+      
+      # ----------------------------
+      # LEVEL 6 controls (Power & Sample Size)
+      # ----------------------------
+      conditionalPanel(
+        condition = "input.level == 'L6'",
+        h5("Power setup (planning)"),
+        tags$small("This level uses a z-approximation to teach α, β, and power."),
+        hr(),
+        numericInput("L6_mu0", "μ₀ (baseline/claim):", value = 75),
+        numericInput("L6_mu1", "μ₁ (true mean under H₁):", value = 80),
+        numericInput("L6_sigma", "σ (SD, planning value):", value = 12, min = 0.0001),
+        sliderInput("L6_n", "Sample size (n):", min = 5, max = 500, value = 50, step = 1),
+        hr(),
+        selectInput("L6_alt", "Test direction (H₁):",
+                    choices = c("μ ≠ μ₀ (two-tailed)" = "two.sided",
+                                "μ > μ₀ (right-tailed)" = "greater",
+                                "μ < μ₀ (left-tailed)" = "less"),
+                    selected = "greater"),
+        sliderInput("L6_alpha", tagList("Significance level (α):", info_icon("α = probability of Type I error.")),
+                    min = 0.001, max = 0.20, value = 0.05, step = 0.001),
+        sliderInput("L6_power_target", tagList("Desired power (1−β) target:", info_icon("Power is the probability of detecting a real effect.")),
+                    min = 0.50, max = 0.95, value = 0.80, step = 0.01),
+        actionButton("calc_L6", "Compute Power", class = "btn-primary"),
+        actionButton("reset_L6", "Reset Level 6", class = "btn-warning")
+      ),
+      
+      hr(),
+      h5("⬇️ Downloads"),
+      tags$small("Downloads use the currently selected level and latest computed results."),
+      downloadButton("download_report", "Download Report (PDF)", class = "btn btn-success"),
+      downloadButton("download_data", "Download Data (CSV)", class = "btn btn-info")
+    ),
+    
+    mainPanel(
+      width = 9,
+      
+      # =========================
+      # LEVEL 1 PANEL
+      # =========================
+      conditionalPanel(
+        condition = "input.level == 'L1'",
+        br(),
+        h3(span(class="level-badge level-1", "LEVEL 1"),
+           "Understanding Sample Mean & Variability",
+           span(class="difficulty", "Foundation")),
+        div(class="teaching-box",
+            h4("Key idea"),
+            tags$ul(
+              tags$li(strong("μ (population mean): "), "fixed number (unknown in real life)."),
+              tags$li(strong("x̄ (sample mean): "), "changes each time you take a new sample."),
+              tags$li(strong(tagList("SE (standard error): ", info_icon("SE is the standard deviation of the sampling distribution of x̄."))),
+                      "typical variation of x̄ across samples."),
+              tags$li(strong("Bigger n → smaller SE → more precise estimate."))
+            ),
+            tags$pre("SE = σ / √n   (if σ known)\nSE ≈ s / √n   (real world: estimate σ using s)")
+        ),
+        div(class="teaching-box",
+            h5("💡 Central Limit Theorem (preview)"),
+            p("Even if the population is skewed, the sampling distribution of x̄ becomes more bell-shaped when n is large (often n ≥ 30).")
+        ),
+        div(class="plot-container",
+            h4("Live metrics"),
+            fluidRow(
+              column(3, uiOutput("m_mu")),
+              column(3, uiOutput("m_sigma")),
+              column(3, uiOutput("m_n")),
+              column(3, uiOutput("m_samples_L1"))
+            ),
+            fluidRow(
+              column(3, uiOutput("m_xbar")),
+              column(3, uiOutput("m_s")),
+              column(3, uiOutput("m_se_sigma")),
+              column(3, uiOutput("m_se_s"))
+            )
+        ),
+        div(class="plot-container",
+            h4("1) Population distribution (concept)"),
+            plotOutput("pop_plot", height = "320px")
+        ),
+        div(class="plot-container",
+            h4("2) Sampling distribution of x̄"),
+            plotOutput("samp_plot", height = "320px"),
+            plotOutput("dots_plot", height = "160px"),
+            uiOutput("empirical_rule_box")
+        ),
+        div(class="plot-container",
+            h4("3) SE vs n (precision)"),
+            plotOutput("se_plot", height = "320px"),
+            uiOutput("se_note_L1")
+        ),
+        div(class="plot-container",
+            h4("Quiz (Level 1)"),
+            radioButtons("q1", "1) If n increases, SE = σ/√n ...",
+                         choices = c("increases"="a","decreases"="b","stays same"="c"), selected = character(0)),
+            radioButtons("q2", "2) Which changes sample-to-sample?",
+                         choices = c("μ"="a","x̄"="b","both change"="c"), selected = character(0)),
+            radioButtons("q3", "3) Larger samples usually give more precise estimates of μ.",
+                         choices = c("True"="a","False"="b"), selected = character(0)),
+            radioButtons("q4", "4) Which gives more precision: n=25 or n=100?",
+                         choices = c("n=25"="a","n=100"="b","same"="c"), selected = character(0)),
+            radioButtons("q5", "5) SE describes spread of individual data points.",
+                         choices = c("True"="a","False"="b"), selected = character(0)),
+            actionButton("check_quiz_L1", "Check Quiz", class = "btn-primary"),
+            uiOutput("quiz_feedback_L1")
+        )
+      ),
+      
+      # =========================
+      # LEVEL 2 PANEL
+      # =========================
+      conditionalPanel(
+        condition = "input.level == 'L2'",
+        br(),
+        h3(span(class="level-badge level-2", "LEVEL 2"),
+           "Point Estimate vs Interval Estimate",
+           span(class="difficulty", "Transition")),
+        div(class="teaching-box",
+            h4("Why we need intervals"),
+            tags$ul(
+              tags$li(strong("Point estimate:"), " x̄ is our best single guess, but it is rarely exactly μ."),
+              tags$li(strong("Interval idea:"), " instead of one number, give a range around x̄."),
+              tags$li(strong("Bigger range:"), " more likely to capture μ (higher confidence)."),
+              tags$li(strong("Smaller range:"), " more precise but more likely to miss μ.")
+            ),
+            tags$pre("Simple interval idea (not full CI yet):  x̄ ± k·SE")
+        ),
+        div(class="plot-container",
+            h4("Live metrics (Level 2)"),
+            fluidRow(
+              column(3, uiOutput("m2_mu")),
+              column(3, uiOutput("m2_n")),
+              column(3, uiOutput("m2_se")),
+              column(3, uiOutput("m2_k"))
+            ),
+            fluidRow(
+              column(3, uiOutput("m2_width")),
+              column(3, uiOutput("m2_B")),
+              column(3, uiOutput("m2_cov")),
+              column(3, uiOutput("m2_hint"))
+            )
+        ),
+        div(class="plot-container",
+            h4("1) Hit-or-miss for x̄"),
+            plotOutput("hitmiss_plot", height = "260px"),
+            uiOutput("hitmiss_note")
+        ),
+        div(class="plot-container",
+            h4("2) Interval capture plot (x̄ ± k·SE)"),
+            plotOutput("interval_plot", height = "420px"),
+            uiOutput("interval_note")
+        ),
+        div(class="plot-container",
+            h4("3) Coverage vs k"),
+            plotOutput("coverage_plot", height = "320px"),
+            uiOutput("coverage_note")
+        ),
+        div(class="plot-container",
+            h4("Quiz (Level 2)"),
+            radioButtons("L2q1", "1) If you increase k, the interval becomes:",
+                         choices = c("Wider"="a","Narrower"="b","No change"="c"), selected = character(0)),
+            radioButtons("L2q2", "2) Wider intervals usually:",
+                         choices = c("Capture μ more often"="a","Capture μ less often"="b","Do not affect capture"="c"),
+                         selected = character(0)),
+            radioButtons("L2q3", "3) The idea x̄ ± k·SE is used because x̄:",
+                         choices = c("Is exactly μ"="a","Varies from sample to sample"="b","Never changes"="c"),
+                         selected = character(0)),
+            radioButtons("L2q4", "4) If you want higher confidence, you usually need:",
+                         choices = c("A narrower interval"="a","A wider interval"="b","No interval"="c"),
+                         selected = character(0)),
+            actionButton("check_quiz_L2", "Check Quiz", class = "btn-primary"),
+            uiOutput("quiz_feedback_L2")
+        )
+      ),
+      
+      # =========================
+      # LEVEL 3 PANEL
+      # =========================
+      conditionalPanel(
+        condition = "input.level == 'L3'",
+        br(),
+        h3(span(class="level-badge level-3", "LEVEL 3"),
+           "Confidence Interval (Real Formula)",
+           span(class="difficulty", "Calculation")),
+        div(class="plot-container",
+            h4("CI results (metrics)"),
+            fluidRow(
+              column(2, uiOutput("L3_m_xbar")),
+              column(2, uiOutput("L3_m_n")),
+              column(2, uiOutput("L3_m_se")),
+              column(2, uiOutput("L3_m_crit")),
+              column(2, uiOutput("L3_m_me")),
+              column(2, uiOutput("L3_m_method"))
+            ),
+            fluidRow(
+              column(6, uiOutput("L3_m_lower")),
+              column(6, uiOutput("L3_m_upper"))
+            )
+        ),
+        div(class="plot-container",
+            h4("1) Distribution view (critical value)"),
+            plotOutput("L3_dist_plot", height = "320px"),
+            uiOutput("L3_dist_note")
+        ),
+        div(class="plot-container",
+            h4("2) Confidence interval on a number line"),
+            plotOutput("L3_ci_line", height = "220px"),
+            uiOutput("L3_interpretation")
+        ),
+        div(class="plot-container",
+            h4("3) z vs t comparison"),
+            plotOutput("L3_overlay", height = "280px"),
+            uiOutput("L3_overlay_note")
+        ),
+        div(class="plot-container",
+            h4("Step-by-step solver"),
+            uiOutput("L3_steps")
+        ),
+        div(class="plot-container",
+            h4("Quiz (Level 3)"),
+            radioButtons("L3q1", "1) When σ is unknown (typical), we use:",
+                         choices = c("z distribution"="a","t distribution"="b","Uniform distribution"="c"),
+                         selected = character(0)),
+            radioButtons("L3q2", "2) If confidence level increases (95% → 99%), CI width usually:",
+                         choices = c("Increases"="a","Decreases"="b","No change"="c"),
+                         selected = character(0)),
+            radioButtons("L3q3", "3) Correct interpretation is:",
+                         choices = c("95% chance μ is inside this interval"="a",
+                                     "95% of such intervals capture μ in the long run"="b",
+                                     "95% of data are in the interval"="c"),
+                         selected = character(0)),
+            radioButtons("L3q4", "4) Degrees of freedom for a one-sample t CI is:",
+                         choices = c("n"="a","n−1"="b","n+1"="c"),
+                         selected = character(0)),
+            actionButton("check_quiz_L3", "Check Quiz", class = "btn-primary"),
+            uiOutput("quiz_feedback_L3")
+        )
+      ),
+      
+      # =========================
+      # LEVEL 4 PANEL
+      # =========================
+      conditionalPanel(
+        condition = "input.level == 'L4'",
+        br(),
+        h3(span(class="level-badge level-4", "LEVEL 4"),
+           "Hypothesis Testing (Concept & Setup)",
+           span(class="difficulty", "Logic")),
+        div(class="plot-container",
+            h4("Test results (metrics)"),
+            fluidRow(
+              column(2, uiOutput("L4_m_xbar")),
+              column(2, uiOutput("L4_m_mu0")),
+              column(2, uiOutput("L4_m_alpha")),
+              column(2, uiOutput("L4_m_method")),
+              column(2, uiOutput("L4_m_stat")),
+              column(2, uiOutput("L4_m_p"))
+            ),
+            fluidRow(
+              column(4, uiOutput("L4_m_se")),
+              column(4, uiOutput("L4_m_crit")),
+              column(4, uiOutput("L4_m_decision"))
+            )
+        ),
+        div(class="plot-container",
+            h4("Visual test"),
+            plotOutput("L4_plot", height = "360px"),
+            uiOutput("L4_plot_note")
+        ),
+        div(class="plot-container",
+            h4("Hypotheses + interpretation"),
+            uiOutput("L4_hypotheses"),
+            uiOutput("L4_interpretation")
+        ),
+        div(class="plot-container",
+            h4("Quiz (Level 4)"),
+            radioButtons("L4q1", "1) H₀ (null hypothesis) usually contains:",
+                         choices = c("An equals sign (μ = μ₀)"="a","Only > sign"="b","Only < sign"="c"),
+                         selected = character(0)),
+            radioButtons("L4q2", "2) α = 0.05 means:",
+                         choices = c("5% chance μ is true"="a",
+                                     "5% Type I error risk (false alarm)"="b",
+                                     "p-value must be 0.05 always"="c"),
+                         selected = character(0)),
+            radioButtons("L4q3", "3) The p-value is:",
+                         choices = c("P(H₀ is true)"="a",
+                                     "P(data this extreme | H₀ true)"="b",
+                                     "Always equal to α"="c"),
+                         selected = character(0)),
+            radioButtons("L4q4", "4) If p-value < α, we:",
+                         choices = c("Reject H₀"="a","Fail to reject H₀"="b","Accept H₀"="c"),
+                         selected = character(0)),
+            actionButton("check_quiz_L4", "Check Quiz", class = "btn-primary"),
+            uiOutput("quiz_feedback_L4")
+        )
+      ),
+      
+      # =========================
+      # LEVEL 5 PANEL
+      # =========================
+      conditionalPanel(
+        condition = "input.level == 'L5'",
+        br(),
+        h3(span(class="level-badge level-5", "LEVEL 5"),
+           "Hypothesis Testing (Complete Procedure)",
+           span(class="difficulty", "Procedure")),
+        div(class="plot-container",
+            h4("Full test results (metrics)"),
+            fluidRow(
+              column(2, uiOutput("L5_m_xbar")),
+              column(2, uiOutput("L5_m_mu0")),
+              column(2, uiOutput("L5_m_alpha")),
+              column(2, uiOutput("L5_m_method")),
+              column(2, uiOutput("L5_m_stat")),
+              column(2, uiOutput("L5_m_p"))
+            ),
+            fluidRow(
+              column(4, uiOutput("L5_m_se")),
+              column(4, uiOutput("L5_m_crit")),
+              column(4, uiOutput("L5_m_decisions"))
+            )
+        ),
+        div(class="plot-container",
+            h4("1) Visual: rejection regions (α) and p-value region"),
+            plotOutput("L5_plot", height = "360px"),
+            uiOutput("L5_plot_note")
+        ),
+        div(class="plot-container",
+            h4("2) Step-by-step explanation"),
+            uiOutput("L5_steps")
+        ),
+        div(class="plot-container",
+            h4("3) Conclusion in business words"),
+            uiOutput("L5_conclusion")
+        ),
+        div(class="plot-container",
+            h4("4) CI equivalence (optional)"),
+            uiOutput("L5_ci_equiv")
+        ),
+        div(class="plot-container",
+            h4("Quiz (Level 5)"),
+            radioButtons("L5q1", "1) If p = 0.03 and α = 0.05, decision is:",
+                         choices = c("Reject H₀"="a","Fail to reject H₀"="b","Accept H₀"="c"),
+                         selected = character(0)),
+            radioButtons("L5q2", "2) “Fail to reject H₀” means:",
+                         choices = c("H₀ is proven true"="a","Not enough evidence against H₀"="b","H₁ is proven false"="c"),
+                         selected = character(0)),
+            radioButtons("L5q3", "3) In a two-tailed test, we reject when:",
+                         choices = c("|test statistic| is large"="a","test statistic is near 0"="b","p-value is always 0.50"="c"),
+                         selected = character(0)),
+            radioButtons("L5q4", "4) Statistical significance means:",
+                         choices = c("Practically important always"="a","Evidence against H₀ at chosen α"="b","The effect is huge"="c"),
+                         selected = character(0)),
+            actionButton("check_quiz_L5", "Check Quiz", class = "btn-primary"),
+            uiOutput("quiz_feedback_L5")
+        )
+      ),
+      
+      # =========================
+      # LEVEL 6 PANEL
+      # =========================
+      conditionalPanel(
+        condition = "input.level == 'L6'",
+        br(),
+        h3(span(class="level-badge level-6", "LEVEL 6"),
+           "Errors, Power & Sample Size",
+           span(class="difficulty", "Advanced")),
+        div(class="teaching-box",
+            h4("What this level teaches"),
+            tags$ul(
+              tags$li(strong(tagList("Type I error (α): ", info_icon("Reject H₀ when H₀ is true (false alarm)."))),
+                      "reject H₀ when H₀ is true."),
+              tags$li(strong(tagList("Type II error (β): ", info_icon("Fail to reject H₀ when H₁ is true (miss)."))),
+                      "fail to reject H₀ when H₁ is true."),
+              tags$li(strong(tagList("Power (1−β): ", info_icon("Probability of correctly detecting a real effect."))),
+                      "probability of detecting a real effect."),
+              tags$li(strong("Sample size planning:"), "increase n to increase power (for fixed α and effect size).")
+            ),
+            tags$pre("Standardized effect:  δ = (μ₁ − μ₀)√n / σ")
+        ),
+        div(class="plot-container",
+            h4("Key metrics (Level 6)"),
+            fluidRow(
+              column(2, uiOutput("L6_m_alpha")),
+              column(2, uiOutput("L6_m_beta")),
+              column(2, uiOutput("L6_m_power")),
+              column(2, uiOutput("L6_m_delta")),
+              column(2, uiOutput("L6_m_crit")),
+              column(2, uiOutput("L6_m_nreq"))
+            ),
+            fluidRow(
+              column(3, uiOutput("L6_m_mu0")),
+              column(3, uiOutput("L6_m_mu1")),
+              column(3, uiOutput("L6_m_effect")),
+              column(3, uiOutput("L6_m_sigma"))
+            )
+        ),
+        div(class="plot-container",
+            h4("1) Error visualizer (overlapping distributions)"),
+            plotOutput("L6_overlap_plot", height = "380px"),
+            uiOutput("L6_overlap_note")
+        ),
+        div(class="plot-container",
+            h4("2) Power curve"),
+            plotOutput("L6_power_curve", height = "320px"),
+            uiOutput("L6_power_note")
+        ),
+        div(class="plot-container",
+            h4("3) Decision matrix"),
+            uiOutput("L6_matrix")
+        ),
+        div(class="plot-container",
+            h4("Quiz (Level 6)"),
+            radioButtons("L6q1", "1) Type I error happens when we:",
+                         choices = c("Reject H₀ when H₀ is true"="a",
+                                     "Fail to reject H₀ when H₀ is true"="b",
+                                     "Reject H₁ when H₁ is true"="c"),
+                         selected = character(0)),
+            radioButtons("L6q2", "2) Increasing sample size n usually makes power:",
+                         choices = c("Increase"="a","Decrease"="b","No change"="c"),
+                         selected = character(0)),
+            radioButtons("L6q3", "3) If we make α smaller (more strict) with n fixed, power usually:",
+                         choices = c("Decreases"="a","Increases"="b","Stays same"="c"),
+                         selected = character(0)),
+            actionButton("check_quiz_L6", "Check Quiz", class = "btn-primary"),
+            uiOutput("quiz_feedback_L6")
+        )
+      )
+    )
+  ),
+  
+  tags$footer(
+    class = "app-footer",
+    div(class="footer-content",
+        div(strong("Developed by: Dr. M.I.M. Riyath"),
+            " | Department of Accountancy and Finance | South Eastern University of Sri Lanka"),
+        div(tags$a(href="mailto:riyath@seu.ac.lk", "riyath@seu.ac.lk",
+                   target="_blank", style="color:white; text-decoration:underline;"))
+    )
+  )
+)
+
+# =============================================================================
+# SERVER
+# =============================================================================
+server <- function(input, output, session) {
+  
+  # ---------- population for L1-L2 ----------
+  pop_rv <- reactiveVal(NULL)
+  
+  regenerate_population <- function() {
+    pop <- make_population(
+      N = input$Npop,
+      mu = input$mu,
+      sigma = input$sigma,
+      shape = input$shape
+    )
+    pop_rv(pop)
+  }
+  
+  observeEvent(list(input$mu, input$sigma, input$shape, input$Npop), {
+    regenerate_population()
+  }, ignoreInit = FALSE)
+  
+  # ---------- Level 1 state ----------
+  xbars_L1 <- reactiveVal(numeric(0))
+  last_L1  <- reactiveVal(list(xbar = NA_real_, s = NA_real_))
+  
+  observeEvent(input$n, {
+    xbars_L1(numeric(0))
+    last_L1(list(xbar = NA_real_, s = NA_real_))
+  }, ignoreInit = TRUE)
+  
+  draw_L1 <- function(B = 1) {
+    pop <- pop_rv(); if (is.null(pop)) return()
+    n <- input$n
+    new_x <- numeric(B)
+    lx <- NA_real_; ls <- NA_real_
+    for (i in seq_len(B)) {
+      samp <- sample(pop, size = n, replace = TRUE)
+      lx <- mean(samp); ls <- sd(samp)
+      new_x[i] <- lx
+    }
+    xbars_L1(c(xbars_L1(), new_x))
+    last_L1(list(xbar = lx, s = ls))
+  }
+  
+  observeEvent(input$draw1,   { draw_L1(1)   })
+  observeEvent(input$draw10,  { draw_L1(10)  })
+  observeEvent(input$draw100, { draw_L1(100) })
+  
+  observeEvent(input$reset_L1, {
+    xbars_L1(numeric(0))
+    last_L1(list(xbar = NA_real_, s = NA_real_))
+  })
+  
+  # ---------- Level 2 state ----------
+  L2_df <- reactiveVal(NULL)
+  observeEvent(input$n, { L2_df(NULL) }, ignoreInit = TRUE)
+  observeEvent(input$reset_L2, { L2_df(NULL) })
+  
+  observeEvent(input$gen_L2, {
+    pop <- pop_rv(); if (is.null(pop)) return()
+    B <- input$B
+    n <- input$n
+    mu_true <- input$mu
+    se <- input$sigma / sqrt(n)
+    k <- input$k_width
+    
+    xbar <- numeric(B)
+    for (i in seq_len(B)) {
+      samp <- sample(pop, size = n, replace = TRUE)
+      xbar[i] <- mean(samp)
+    }
+    lower <- xbar - k * se
+    upper <- xbar + k * se
+    contains <- (lower <= mu_true) & (upper >= mu_true)
+    
+    df <- data.frame(
+      idx = 1:B,
+      xbar = xbar,
+      lower = lower,
+      upper = upper,
+      contains = contains,
+      inside = abs(xbar - mu_true) <= k * se
+    )
+    L2_df(df)
+  })
+  
+  # =============================================================================
+  # LEVEL 3
+  # =============================================================================
+  L3_result <- reactiveVal(NULL)
+  
+  get_L3_stats <- reactive({
+    mode <- input$L3_input_mode
+    if (mode == "example") {
+      if (input$L3_example == "retail")    return(list(xbar = 72, s = 12, n = 50, context = "Retail: average transaction value"))
+      if (input$L3_example == "marketing") return(list(xbar = 7.2, s = 1.5, n = 100, context = "Marketing: customer satisfaction (0–10)"))
+      return(list(xbar = 500, s = 10, n = 25, context = "Quality control: product weight (g)"))
+    }
+    if (mode == "raw") {
+      nums <- parse_raw_numbers(input$raw_data)
+      if (length(nums) < 2) return(list(error = "Please enter at least 2 numbers."))
+      return(list(xbar = mean(nums), s = sd(nums), n = length(nums), context = "Your raw data"))
+    }
+    list(xbar = input$xbar_in, s = input$s_in, n = input$n_in, context = "Your summary statistics")
+  })
+  
+  observeEvent(input$reset_L3, { L3_result(NULL) })
+  
+  observeEvent(input$calc_ci, {
+    st <- get_L3_stats()
+    if (!is.null(st$error)) { L3_result(list(error = st$error)); return() }
+    
+    xbar <- st$xbar; s <- st$s; n <- st$n
+    if (is.null(n) || n < 5) { L3_result(list(error = "Please use n ≥ 5 for this teaching demo.")); return() }
+    
+    conf <- as.numeric(input$conf_level)
+    sigma_known <- (input$sigma_known == "yes")
+    sigma <- if (sigma_known) input$sigma_in else NULL
+    
+    ci <- compute_ci(xbar, s, n, conf, sigma_known, sigma)
+    
+    L3_result(list(
+      xbar = xbar, s = s, n = n, conf = conf, alpha = 1-conf,
+      method = ci$method, df = ci$df, se = ci$se, crit = ci$crit, me = ci$me,
+      lower = ci$lower, upper = ci$upper, context = st$context
+    ))
+  })
+  
+  # =============================================================================
+  # LEVEL 4
+  # =============================================================================
+  L4_result <- reactiveVal(NULL)
+  
+  get_L4_stats <- reactive({
+    mode <- input$L4_input_mode
+    if (mode == "example") {
+      if (input$L4_example == "mkt_up")  return(list(xbar = 52, s = 10, n = 60, context = "Marketing: did average spend increase after promotion?"))
+      if (input$L4_example == "ops_diff") return(list(xbar = 3.2, s = 0.8, n = 40, context = "Operations: did delivery time change from the SLA value?"))
+      return(list(xbar = 10.15, s = 0.18, n = 25, context = "Quality: is part length too high (out of calibration)?"))
+    }
+    if (mode == "raw") {
+      nums <- parse_raw_numbers(input$raw4_data)
+      if (length(nums) < 2) return(list(error = "Please enter at least 2 numbers."))
+      return(list(xbar = mean(nums), s = sd(nums), n = length(nums), context = "Your raw data"))
+    }
+    list(xbar = input$xbar4_in, s = input$s4_in, n = input$n4_in, context = "Your summary statistics")
+  })
+  
+  observeEvent(input$reset_L4, { L4_result(NULL) })
+  
+  observeEvent(input$calc_ht, {
+    st <- get_L4_stats()
+    if (!is.null(st$error)) { L4_result(list(error = st$error)); return() }
+    
+    xbar <- st$xbar; s <- st$s; n <- st$n
+    if (is.null(n) || n < 5) { L4_result(list(error = "Please use n ≥ 5 for this teaching demo.")); return() }
+    
+    mu0 <- input$mu0
+    alpha <- as.numeric(input$alpha)
+    alternative <- input$alt
+    sigma_known <- (input$sigma_known4 == "yes")
+    sigma <- if (sigma_known) input$sigma4_in else NULL
+    
+    res <- compute_test(xbar, s, n, mu0, alpha, alternative, sigma_known, sigma)
+    decision <- if (res$reject_p) "Reject H₀" else "Fail to reject H₀"
+    
+    L4_result(c(res, list(
+      xbar = xbar, s = s, n = n, mu0 = mu0,
+      alpha = alpha, alternative = alternative,
+      decision = decision, context = st$context
+    )))
+  })
+  
+  # =============================================================================
+  # LEVEL 5
+  # =============================================================================
+  L5_result <- reactiveVal(NULL)
+  
+  get_L5_stats <- reactive({
+    mode <- input$L5_input_mode
+    if (mode == "example") {
+      if (input$L5_example == "retail75") return(list(xbar = 72, s = 12, n = 50, context = "Retail: average transaction differs from $75?"))
+      if (input$L5_example == "qc500")    return(list(xbar = 503, s = 10, n = 25, context = "Quality control: does mean weight meet 500g?"))
+      return(list(xbar = 2.85, s = 0.70, n = 40, context = "Operations: did delivery time improve (< 3 days)?"))
+    }
+    if (mode == "raw") {
+      nums <- parse_raw_numbers(input$raw5_data)
+      if (length(nums) < 2) return(list(error = "Please enter at least 2 numbers."))
+      return(list(xbar = mean(nums), s = sd(nums), n = length(nums), context = "Your raw data"))
+    }
+    list(xbar = input$xbar5_in, s = input$s5_in, n = input$n5_in, context = "Your summary statistics")
+  })
+  
+  observeEvent(input$reset_L5, { L5_result(NULL) })
+  
+  observeEvent(input$calc_ht5, {
+    st <- get_L5_stats()
+    if (!is.null(st$error)) { L5_result(list(error = st$error)); return() }
+    
+    xbar <- st$xbar; s <- st$s; n <- st$n
+    if (is.null(n) || n < 5) { L5_result(list(error = "Please use n ≥ 5 for this teaching demo.")); return() }
+    
+    mu0 <- input$mu05
+    alpha <- as.numeric(input$alpha5)
+    alternative <- input$alt5
+    sigma_known <- (input$sigma_known5 == "yes")
+    sigma <- if (sigma_known) input$sigma5_in else NULL
+    
+    res <- compute_test(xbar, s, n, mu0, alpha, alternative, sigma_known, sigma)
+    
+    decision_p  <- if (res$reject_p)  "Reject H₀" else "Fail to reject H₀"
+    decision_cv <- if (res$reject_cv) "Reject H₀" else "Fail to reject H₀"
+    
+    ci_equiv <- NULL
+    if (isTRUE(input$show_ci_equiv) && alternative == "two.sided") {
+      conf <- 1 - alpha
+      ci <- compute_ci(xbar, s, n, conf, sigma_known, sigma)
+      ci_equiv <- list(conf = conf, ci = ci, excludes = (mu0 < ci$lower || mu0 > ci$upper))
+    }
+    
+    L5_result(c(res, list(
+      xbar = xbar, s = s, n = n, mu0 = mu0,
+      alpha = alpha, alternative = alternative,
+      decision_p = decision_p,
+      decision_cv = decision_cv,
+      context = st$context,
+      ci_equiv = ci_equiv
+    )))
+  })
+  
+  # =============================================================================
+  # LEVEL 6
+  # =============================================================================
+  L6_result <- reactiveVal(NULL)
+  observeEvent(input$reset_L6, { L6_result(NULL) })
+  
+  observeEvent(input$calc_L6, {
+    mu0 <- input$L6_mu0
+    mu1 <- input$L6_mu1
+    sigma <- max(1e-9, input$L6_sigma)
+    n <- input$L6_n
+    alpha <- input$L6_alpha
+    alternative <- input$L6_alt
+    power_target <- input$L6_power_target
+    
+    effect <- mu1 - mu0
+    delta <- effect * sqrt(n) / sigma
+    
+    cv <- crit_values_z(alpha, alternative)
+    beta <- beta_from_delta(delta, alpha, alternative)
+    power <- 1 - beta
+    
+    n_req <- required_n_for_power(mu0, mu1, sigma, alpha, alternative, power_target)
+    
+    L6_result(list(
+      mu0 = mu0, mu1 = mu1, sigma = sigma, n = n,
+      effect = effect, delta = delta,
+      alpha = alpha, beta = beta, power = power,
+      alternative = alternative,
+      crit_left = cv$crit_left, crit_right = cv$crit_right,
+      power_target = power_target,
+      n_req = n_req
+    ))
+  })
+  
+  # =============================================================================
+  # DOWNLOADS
+  # =============================================================================
+  output$download_data <- downloadHandler(
+    filename = function() paste0("Inference_App_Data_", input$level, "_", Sys.Date(), ".csv"),
+    content = function(file) {
+      lvl <- isolate(input$level)
+      
+      if (lvl == "L1") {
+        x <- isolate(xbars_L1())
+        df <- if (length(x) == 0) data.frame(message = "No Level 1 samples yet.") else data.frame(sample_index = seq_along(x), xbar = x)
+        write.csv(df, file, row.names = FALSE)
+      } else if (lvl == "L2") {
+        df <- isolate(L2_df())
+        if (is.null(df)) df <- data.frame(message = "No Level 2 intervals generated yet.")
+        write.csv(df, file, row.names = FALSE)
+      } else if (lvl == "L3") {
+        r <- isolate(L3_result())
+        if (is.null(r) || !is.null(r$error)) {
+          df <- data.frame(message = "No Level 3 CI computed yet.")
+        } else {
+          df <- data.frame(
+            xbar = r$xbar, s = r$s, n = r$n, conf = r$conf,
+            method = r$method, df = ifelse(is.na(r$df), NA, r$df),
+            se = r$se, crit = r$crit, me = r$me,
+            lower = r$lower, upper = r$upper,
+            context = r$context
+          )
+        }
+        write.csv(df, file, row.names = FALSE)
+      } else if (lvl == "L4") {
+        r <- isolate(L4_result())
+        if (is.null(r) || !is.null(r$error)) {
+          df <- data.frame(message = "No Level 4 test computed yet.")
+        } else {
+          df <- data.frame(
+            xbar = r$xbar, s = r$s, n = r$n, mu0 = r$mu0,
+            alpha = r$alpha, alternative = r$alternative,
+            method = r$method, df = ifelse(is.na(r$df), NA, r$df),
+            se = r$se, stat = r$stat, pval = r$pval,
+            decision = r$decision,
+            context = r$context
+          )
+        }
+        write.csv(df, file, row.names = FALSE)
+      } else if (lvl == "L5") {
+        r <- isolate(L5_result())
+        if (is.null(r) || !is.null(r$error)) {
+          df <- data.frame(message = "No Level 5 full test computed yet.")
+        } else {
+          df <- data.frame(
+            xbar = r$xbar, s = r$s, n = r$n, mu0 = r$mu0,
+            alpha = r$alpha, alternative = r$alternative,
+            method = r$method, df = ifelse(is.na(r$df), NA, r$df),
+            se = r$se, stat = r$stat, pval = r$pval,
+            decision_p = r$decision_p, decision_cv = r$decision_cv,
+            context = r$context
+          )
+        }
+        write.csv(df, file, row.names = FALSE)
+      } else {
+        r <- isolate(L6_result())
+        if (is.null(r)) {
+          df <- data.frame(message = "No Level 6 power computed yet.")
+          write.csv(df, file, row.names = FALSE)
+        } else {
+          # Export power curve table (useful for teaching)
+          n_grid <- seq(5, 400, by = 5)
+          delta_grid <- (r$mu1 - r$mu0) * sqrt(n_grid) / r$sigma
+          beta_grid <- sapply(delta_grid, beta_from_delta, alpha = r$alpha, alternative = r$alternative)
+          power_grid <- 1 - beta_grid
+          df <- data.frame(n = n_grid, power = power_grid)
+          write.csv(df, file, row.names = FALSE)
+        }
+      }
+    }
+  )
+  
+  output$download_report <- downloadHandler(
+    filename = function() paste0("Inference_App_Report_", input$level, "_", Sys.Date(), ".pdf"),
+    content = function(file) {
+      lvl <- isolate(input$level)
+      pdf(file, width = 8.5, height = 11)
+      
+      # header page
+      pdf_text_page(
+        "Statistical Inference Teaching App — Report",
+        c(
+          paste0("Date: ", format(Sys.time(), "%Y-%m-%d %H:%M:%S")),
+          paste0("Selected level: ", lvl),
+          "",
+          "Note: This report summarizes the latest computed results for the selected level."
+        )
+      )
+      
+      # Level-specific pages
+      if (lvl == "L1") {
+        pop <- isolate(pop_rv())
+        x <- isolate(xbars_L1())
+        se <- isolate(input$sigma / sqrt(input$n))
+        lx <- isolate(last_L1()$xbar)
+        
+        pdf_text_page("Level 1 Summary", c(
+          paste0("μ = ", isolate(input$mu)),
+          paste0("σ = ", isolate(input$sigma)),
+          paste0("Shape = ", isolate(input$shape)),
+          paste0("n = ", isolate(input$n)),
+          paste0("#samples drawn = ", length(x)),
+          paste0("SE = σ/√n = ", round(se, 6)),
+          paste0("Latest x̄ = ", ifelse(is.na(lx), "NA", round(lx, 6)))
+        ))
+        
+        if (!is.null(pop)) { print(plot_population(pop, isolate(input$mu))) }
+        if (length(x) > 0) {
+          print(plot_sampling_dist(x, isolate(input$mu), last_xbar = lx))
+          print(plot_se_vs_n(isolate(input$sigma), isolate(input$n)))
+        }
+        
+      } else if (lvl == "L2") {
+        df <- isolate(L2_df())
+        pdf_text_page("Level 2 Summary", c(
+          paste0("μ = ", isolate(input$mu)),
+          paste0("σ = ", isolate(input$sigma)),
+          paste0("n = ", isolate(input$n)),
+          paste0("k = ", isolate(input$k_width)),
+          paste0("B = ", isolate(input$B)),
+          paste0("SE = ", round(isolate(input$sigma / sqrt(input$n)), 6)),
+          paste0("Coverage = ", ifelse(is.null(df), "NA", paste0(round(100 * mean(df$contains), 1), "%")))
+        ))
+        if (!is.null(df)) {
+          se <- isolate(input$sigma / sqrt(input$n))
+          print(plot_hit_miss_xbar(df, isolate(input$mu), isolate(input$k_width), se))
+          print(plot_intervals(df, isolate(input$mu)))
+          print(plot_coverage_curve(isolate(input$k_width), mean(df$contains), isolate(input$n), isolate(input$shape)))
+        }
+        
+      } else if (lvl == "L3") {
+        r <- isolate(L3_result())
+        if (is.null(r) || !is.null(r$error)) {
+          pdf_text_page("Level 3 Summary", c("No CI computed yet."))
+        } else {
+          pdf_text_page("Level 3 Summary (Confidence Interval)", c(
+            paste0("Context: ", r$context),
+            paste0("x̄ = ", round(r$xbar, 6)),
+            paste0("s = ", round(r$s, 6)),
+            paste0("n = ", r$n),
+            paste0("Confidence = ", round(100 * r$conf, 1), "%"),
+            paste0("Method = ", r$method, ifelse(r$method == "t", paste0(" (df=", r$df, ")"), "")),
+            paste0("SE = ", round(r$se, 6)),
+            paste0("Critical value = ", round(r$crit, 6)),
+            paste0("ME = ", round(r$me, 6)),
+            paste0("CI = [", round(r$lower, 6), ", ", round(r$upper, 6), "]")
+          ))
+          print(if (r$method == "z") plot_ci_distribution("z", r$conf) else plot_ci_distribution("t", r$conf, df = r$df))
+          print(plot_ci_numberline(r$xbar, r$lower, r$upper))
+        }
+        
+      } else if (lvl == "L4") {
+        r <- isolate(L4_result())
+        if (is.null(r) || !is.null(r$error)) {
+          pdf_text_page("Level 4 Summary", c("No hypothesis test computed yet."))
+        } else {
+          pdf_text_page("Level 4 Summary (Hypothesis Test Concept)", c(
+            paste0("Context: ", r$context),
+            paste0("μ₀ = ", r$mu0),
+            paste0("Alternative = ", r$alternative),
+            paste0("α = ", r$alpha),
+            paste0("x̄ = ", round(r$xbar, 6), "  |  n = ", r$n),
+            paste0("SE = ", round(r$se, 6)),
+            paste0("Test statistic = ", round(r$stat, 6)),
+            paste0("p-value = ", ifelse(r$pval < 0.001, "<0.001", round(r$pval, 6))),
+            paste0("Decision (p-value approach) = ", r$decision)
+          ))
+          dfplot <- ifelse(is.na(r$df), 1, r$df)
+          print(plot_ht_distribution(r$method, dfplot, r$stat, r$alpha, r$alternative, r$crit_left, r$crit_right))
+        }
+        
+      } else if (lvl == "L5") {
+        r <- isolate(L5_result())
+        if (is.null(r) || !is.null(r$error)) {
+          pdf_text_page("Level 5 Summary", c("No full hypothesis test computed yet."))
+        } else {
+          pdf_text_page("Level 5 Summary (Complete Hypothesis Test)", c(
+            paste0("Context: ", r$context),
+            paste0("μ₀ = ", r$mu0),
+            paste0("Alternative = ", r$alternative),
+            paste0("α = ", r$alpha),
+            paste0("x̄ = ", round(r$xbar, 6), "  |  n = ", r$n),
+            paste0("SE = ", round(r$se, 6)),
+            paste0("Test statistic = ", round(r$stat, 6)),
+            paste0("p-value = ", ifelse(r$pval < 0.001, "<0.001", round(r$pval, 6))),
+            paste0("Decision (p-value) = ", r$decision_p),
+            paste0("Decision (critical value) = ", r$decision_cv)
+          ))
+          dfplot <- ifelse(is.na(r$df), 1, r$df)
+          print(plot_ht_distribution(r$method, dfplot, r$stat, r$alpha, r$alternative, r$crit_left, r$crit_right))
+        }
+        
+      } else {
+        r <- isolate(L6_result())
+        if (is.null(r)) {
+          pdf_text_page("Level 6 Summary", c("No power computed yet."))
+        } else {
+          pdf_text_page("Level 6 Summary (Errors, Power, Sample Size)", c(
+            paste0("μ₀ = ", r$mu0, " | μ₁ = ", r$mu1),
+            paste0("σ (planning) = ", r$sigma),
+            paste0("n = ", r$n),
+            paste0("Alternative = ", r$alternative),
+            paste0("α = ", round(r$alpha, 6)),
+            paste0("β = ", round(r$beta, 6)),
+            paste0("Power = ", round(r$power, 6)),
+            paste0("δ = ", round(r$delta, 6)),
+            paste0("Target power = ", r$power_target, " → required n ≈ ", r$n_req)
+          ))
+          print(plot_power_overlap(r$delta, r$alpha, r$alternative))
+          print(plot_power_curve(r$mu0, r$mu1, r$sigma, r$alpha, r$alternative, n_now = r$n, n_max = 400))
+        }
+      }
+      
+      dev.off()
+    }
+  )
+  
+  # =============================================================================
+  # Outputs: Level 1
+  # =============================================================================
+  output$pop_plot <- renderPlot({ req(pop_rv()); plot_population(pop_rv(), mu_true = input$mu) })
+  
+  output$m_mu <- renderUI(metric_card("μ (set)", round(input$mu, 3), "population mean"))
+  output$m_sigma <- renderUI(metric_card("σ (set)", round(input$sigma, 3), "population SD"))
+  output$m_n <- renderUI(metric_card("n", as.character(input$n), "sample size"))
+  output$m_samples_L1 <- renderUI(metric_card("# samples", length(xbars_L1()), "draws so far"))
+  
+  output$m_xbar <- renderUI({
+    x <- last_L1()$xbar
+    metric_card("Last x̄", ifelse(is.na(x), "—", round(x, 3)), "latest sample mean")
+  })
+  output$m_s <- renderUI({
+    s <- last_L1()$s
+    metric_card("Last s", ifelse(is.na(s), "—", round(s, 3)), "latest sample SD")
+  })
+  output$m_se_sigma <- renderUI({
+    se <- input$sigma / sqrt(input$n)
+    metric_card("SE = σ/√n", round(se, 4), "theory (uses σ)", icon = info_icon("Standard error: typical spread of x̄ across samples."))
+  })
+  output$m_se_s <- renderUI({
+    s <- last_L1()$s
+    if (is.na(s)) return(metric_card("SE ≈ s/√n", "—", "needs a sample", icon = info_icon("Estimated SE using sample SD (s).")))
+    metric_card("SE ≈ s/√n", round(s / sqrt(input$n), 4), "real world (uses s)", icon = info_icon("Estimated SE using sample SD (s)."))
+  })
+  
+  output$samp_plot <- renderPlot({
+    req(length(xbars_L1()) > 0)
+    plot_sampling_dist(xbars_L1(), mu_true = input$mu, last_xbar = last_L1()$xbar)
+  })
+  output$dots_plot <- renderPlot({ req(length(xbars_L1()) > 0); plot_xbar_dots(xbars_L1()) })
+  
+  output$empirical_rule_box <- renderUI({
+    xbars <- xbars_L1()
+    if (length(xbars) < 50) return(NULL)
+    
+    se <- input$sigma / sqrt(input$n)
+    lower <- input$mu - 2 * se
+    upper <- input$mu + 2 * se
+    inside <- mean(xbars >= lower & xbars <= upper)
+    
+    div(class="teaching-box",
+        h5("📊 Rule-of-thumb check (preview for Level 2)"),
+        p("About 95% of x̄ values should fall within μ ± 2SE (when sampling distribution is bell-shaped)."),
+        p(strong("Your result:"), " ", round(100 * inside, 1), "% of ", length(xbars), " sample means were within [",
+          round(lower, 2), ", ", round(upper, 2), "].")
+    )
+  })
+  
+  output$se_plot <- renderPlot({ plot_se_vs_n(input$sigma, n_now = input$n, n_max = 500) })
+  
+  output$se_note_L1 <- renderUI({
+    se_now <- input$sigma / sqrt(input$n)
+    div(class="teaching-box",
+        h5("Interpretation"),
+        p("For your current n = ", strong(input$n), ", SE = ", strong(round(se_now, 4)), "."),
+        p("SE is the standard deviation of the sampling distribution of x̄.")
+    )
+  })
+  
+  observeEvent(input$check_quiz_L1, {
+    output$quiz_feedback_L1 <- renderUI({
+      qs <- list(input$q1, input$q2, input$q3, input$q4, input$q5)
+      if (any(sapply(qs, function(z) is.null(z) || z == ""))) {
+        return(div(class="quiz-incorrect", "Please answer all 5 questions."))
+      }
+      correct <- c(q1="b", q2="b", q3="a", q4="b", q5="b")
+      ans <- c(q1=input$q1, q2=input$q2, q3=input$q3, q4=input$q4, q5=input$q5)
+      score <- sum(ans == correct)
+      
+      if (score == 5) div(class="quiz-correct", strong("Excellent ✅  Score: 5/5"))
+      else div(class="quiz-incorrect",
+               strong(paste0("Not yet ❌  Score: ", score, "/5")),
+               tags$ul(
+                 tags$li("SE decreases when n increases."),
+                 tags$li("μ is fixed; x̄ varies."),
+                 tags$li("SE is about x̄ (not individual data points).")
+               ))
+    })
+  })
+  
+  # =============================================================================
+  # Outputs: Level 2
+  # =============================================================================
+  output$m2_mu <- renderUI(metric_card("μ (set)", round(input$mu, 3), "true mean (known here)"))
+  output$m2_n  <- renderUI(metric_card("n", as.character(input$n), "sample size"))
+  output$m2_se <- renderUI(metric_card("SE", round(input$sigma / sqrt(input$n), 4), "σ/√n", icon = info_icon("SE: typical spread of x̄ across samples.")))
+  output$m2_k  <- renderUI(metric_card("k", round(input$k_width, 2), "half-width multiplier"))
+  output$m2_width <- renderUI(metric_card("Interval width", round(2 * input$k_width * (input$sigma / sqrt(input$n)), 4), "≈ 2·k·SE"))
+  output$m2_B <- renderUI(metric_card("Generated", as.character(input$B), "intervals per run"))
+  output$m2_cov <- renderUI({
+    df <- L2_df()
+    if (is.null(df)) return(metric_card("Coverage", "—", "generate first"))
+    metric_card("Coverage", paste0(round(100*mean(df$contains), 1), "%"), "captured μ")
+  })
+  output$m2_hint <- renderUI({
+    df <- L2_df()
+    if (is.null(df)) return(metric_card("Tip", "Generate", "to see capture"))
+    cov <- mean(df$contains)
+    if (cov >= 0.94 && cov <= 0.97 && abs(input$k_width - 2) < 0.15) metric_card("Insight", "≈95%", "k≈2 works well")
+    else metric_card("Try", "Change k", "wider → higher capture")
+  })
+  
+  output$hitmiss_plot <- renderPlot({
+    req(L2_df())
+    se <- input$sigma / sqrt(input$n)
+    plot_hit_miss_xbar(L2_df(), mu_true = input$mu, k = input$k_width, se = se)
+  })
+  output$hitmiss_note <- renderUI({
+    if (is.null(L2_df())) div(class="teaching-box",
+                              h5("What to do"),
+                              p("Click ", strong("Generate"), " to create sample means x̄."),
+                              p("Green dots are x̄ values within μ ± k·SE."))
+    else div(class="teaching-box",
+             h5("Interpretation"),
+             p("This plot shows how close x̄ is to μ across repeated samples."),
+             p("Next plot turns this into interval thinking: x̄ ± k·SE."))
+  })
+  
+  output$interval_plot <- renderPlot({ req(L2_df()); plot_intervals(L2_df(), mu_true = input$mu) })
+  output$interval_note <- renderUI({
+    df <- L2_df(); if (is.null(df)) return(NULL)
+    div(class="teaching-box",
+        h5("Meaning"),
+        p("Each line is an interval: x̄ ± k·SE."),
+        p("If it crosses the dashed μ line → it captured μ (green)."),
+        p("Your current capture rate is ", strong(paste0(round(100*mean(df$contains), 1), "%")), "."))
+  })
+  
+  output$coverage_plot <- renderPlot({
+    req(L2_df())
+    plot_coverage_curve(input$k_width, mean(L2_df()$contains), input$n, input$shape)
+  })
+  output$coverage_note <- renderUI({
+    if (is.null(L2_df())) return(NULL)
+    div(class="teaching-box",
+        h5("Key takeaway"),
+        p("Wider intervals (bigger k) capture μ more often (higher confidence), but are less precise."),
+        p("Level 3 replaces “k” with the correct critical value (z* or t*)."))
+  })
+  
+  observeEvent(input$check_quiz_L2, {
+    output$quiz_feedback_L2 <- renderUI({
+      qs <- list(input$L2q1, input$L2q2, input$L2q3, input$L2q4)
+      if (any(sapply(qs, function(z) is.null(z) || z == ""))) return(div(class="quiz-incorrect", "Please answer all 4 questions."))
+      correct <- c(L2q1="a", L2q2="a", L2q3="b", L2q4="b")
+      ans <- c(L2q1=input$L2q1, L2q2=input$L2q2, L2q3=input$L2q3, L2q4=input$L2q4)
+      score <- sum(ans == correct)
+      if (score == 4) div(class="quiz-correct", strong("Excellent ✅  Score: 4/4"))
+      else div(class="quiz-incorrect",
+               strong(paste0("Not yet ❌  Score: ", score, "/4")),
+               tags$ul(
+                 tags$li("Increasing k makes the interval wider."),
+                 tags$li("Wider intervals capture μ more often."),
+                 tags$li("We need intervals because x̄ varies from sample to sample.")
+               ))
+    })
+  })
+  
+  # =============================================================================
+  # Outputs: Level 3
+  # =============================================================================
+  output$L3_m_xbar <- renderUI({ r <- L3_result(); metric_card("x̄", if (is.null(r) || !is.null(r$error)) "—" else round(r$xbar, 4), "point estimate") })
+  output$L3_m_n    <- renderUI({ r <- L3_result(); metric_card("n", if (is.null(r) || !is.null(r$error)) "—" else as.character(r$n), "sample size") })
+  output$L3_m_se   <- renderUI({
+    r <- L3_result()
+    metric_card("SE", if (is.null(r) || !is.null(r$error)) "—" else round(r$se, 6), "standard error",
+                icon = info_icon("SE is the estimated SD of x̄: s/√n or σ/√n."))
+  })
+  output$L3_m_crit <- renderUI({ r <- L3_result(); metric_card("Critical", if (is.null(r) || !is.null(r$error)) "—" else round(r$crit, 4), "z* or t*") })
+  output$L3_m_me   <- renderUI({ r <- L3_result(); metric_card("ME", if (is.null(r) || !is.null(r$error)) "—" else round(r$me, 6), "margin of error") })
+  output$L3_m_method <- renderUI({
+    r <- L3_result()
+    if (is.null(r) || !is.null(r$error)) return(metric_card("Method", "—", "z or t"))
+    if (r$method == "z") metric_card("Method", "z", "σ known (rare)") else metric_card("Method", "t", paste0("df=", r$df))
+  })
+  output$L3_m_lower <- renderUI({ r <- L3_result(); metric_card("Lower", if (is.null(r) || !is.null(r$error)) "—" else round(r$lower, 6), "CI lower") })
+  output$L3_m_upper <- renderUI({ r <- L3_result(); metric_card("Upper", if (is.null(r) || !is.null(r$error)) "—" else round(r$upper, 6), "CI upper") })
+  
+  output$L3_dist_plot <- renderPlot({
+    r <- L3_result(); req(r); validate(need(is.null(r$error), r$error))
+    if (r$method == "z") plot_ci_distribution("z", r$conf) else plot_ci_distribution("t", r$conf, df = r$df)
+  })
+  output$L3_dist_note <- renderUI({
+    r <- L3_result()
+    if (is.null(r)) return(div(class="teaching-box", h5("What to do"), p("Enter data and click Calculate CI.")))
+    if (!is.null(r$error)) return(div(class="quiz-incorrect", r$error))
+    div(class="teaching-box", h5("Meaning"), p("The dashed lines show the critical values used to build the interval."))
+  })
+  output$L3_ci_line <- renderPlot({
+    r <- L3_result(); req(r); validate(need(is.null(r$error), r$error))
+    plot_ci_numberline(r$xbar, r$lower, r$upper)
+  })
+  output$L3_interpretation <- renderUI({
+    r <- L3_result()
+    if (is.null(r) || !is.null(r$error)) return(NULL)
+    div(class="teaching-box",
+        h5("Interpretation"),
+        p("We are ", strong(paste0(round(100*r$conf), "%")), " confident that μ is between ",
+          strong(round(r$lower, 4)), " and ", strong(round(r$upper, 4)), "."))
+  })
+  output$L3_overlay <- renderPlot({
+    r <- L3_result(); req(r); validate(need(is.null(r$error), r$error))
+    df <- ifelse(is.na(r$df), max(5, r$n - 1), r$df)
+    plot_z_vs_t_overlay(df = df)
+  })
+  output$L3_overlay_note <- renderUI({
+    r <- L3_result()
+    if (is.null(r) || !is.null(r$error)) return(NULL)
+    div(class="teaching-box", h5("Why t?"), p("When σ is unknown, t accounts for extra uncertainty from using s."))
+  })
+  output$L3_steps <- renderUI({
+    r <- L3_result()
+    if (is.null(r)) return(div(class="teaching-box", p("Click Calculate CI to see steps.")))
+    if (!is.null(r$error)) return(div(class="quiz-incorrect", r$error))
+    div(class="teaching-box",
+        tags$ol(
+          tags$li(p("Compute SE = ", round(r$se, 6))),
+          tags$li(p("Find critical value = ", round(r$crit, 4))),
+          tags$li(p("ME = critical × SE = ", round(r$me, 6))),
+          tags$li(p("CI = [", round(r$lower, 4), ", ", round(r$upper, 4), "]"))
+        ))
+  })
+  
+  observeEvent(input$check_quiz_L3, {
+    output$quiz_feedback_L3 <- renderUI({
+      qs <- list(input$L3q1, input$L3q2, input$L3q3, input$L3q4)
+      if (any(sapply(qs, function(z) is.null(z) || z == ""))) return(div(class="quiz-incorrect", "Please answer all 4 questions."))
+      correct <- c(L3q1="b", L3q2="a", L3q3="b", L3q4="b")
+      ans <- c(L3q1=input$L3q1, L3q2=input$L3q2, L3q3=input$L3q3, L3q4=input$L3q4)
+      score <- sum(ans == correct)
+      if (score == 4) div(class="quiz-correct", strong("Excellent ✅  Score: 4/4"))
+      else div(class="quiz-incorrect",
+               strong(paste0("Not yet ❌  Score: ", score, "/4")),
+               tags$ul(
+                 tags$li("Use t when σ is unknown."),
+                 tags$li("Higher confidence → wider interval."),
+                 tags$li("Correct interpretation: long-run capture rate."),
+                 tags$li("df = n − 1.")
+               ))
+    })
+  })
+  
+  # =============================================================================
+  # Outputs: Level 4
+  # =============================================================================
+  output$L4_m_xbar <- renderUI({ r <- L4_result(); metric_card("x̄", if (is.null(r) || !is.null(r$error)) "—" else round(r$xbar, 4), "sample mean") })
+  output$L4_m_mu0 <- renderUI({ r <- L4_result(); metric_card("μ₀", if (is.null(r) || !is.null(r$error)) "—" else round(r$mu0, 4), "claimed mean") })
+  output$L4_m_alpha <- renderUI({
+    r <- L4_result()
+    metric_card("α", if (is.null(r) || !is.null(r$error)) "—" else as.character(r$alpha), "significance",
+                icon = info_icon("α is the Type I error risk (false alarm)."))
+  })
+  output$L4_m_method <- renderUI({
+    r <- L4_result()
+    if (is.null(r) || !is.null(r$error)) return(metric_card("Test", "—", "z or t"))
+    if (r$method == "z") metric_card("Test", "z", "σ known") else metric_card("Test", "t", paste0("df=", r$df))
+  })
+  output$L4_m_se <- renderUI({
+    r <- L4_result()
+    metric_card("SE", if (is.null(r) || !is.null(r$error)) "—" else round(r$se, 6), "standard error",
+                icon = info_icon("SE is the estimated SD of x̄."))
+  })
+  output$L4_m_stat <- renderUI({ r <- L4_result(); metric_card("Test stat", if (is.null(r) || !is.null(r$error)) "—" else round(r$stat, 4), "(x̄−μ₀)/SE") })
+  output$L4_m_p <- renderUI({
+    r <- L4_result()
+    metric_card("p-value", if (is.null(r) || !is.null(r$error)) "—" else ifelse(r$pval < 0.001, "<0.001", round(r$pval, 4)),
+                "tail area", icon = info_icon("p-value = P(data this extreme | H₀ true)."))
+  })
+  output$L4_m_crit <- renderUI({
+    r <- L4_result()
+    if (is.null(r) || !is.null(r$error)) return(metric_card("Critical", "—", "cutoff(s)"))
+    if (r$alternative == "two.sided") metric_card("Critical", paste0("[", round(r$crit_left, 3), ", ", round(r$crit_right, 3), "]"), "reject outside")
+    else if (r$alternative == "greater") metric_card("Critical", round(r$crit_right, 3), "reject if stat > crit")
+    else metric_card("Critical", round(r$crit_left, 3), "reject if stat < crit")
+  })
+  output$L4_m_decision <- renderUI({ r <- L4_result(); metric_card("Decision", if (is.null(r) || !is.null(r$error)) "—" else r$decision, "at α") })
+  
+  output$L4_plot <- renderPlot({
+    r <- L4_result(); req(r); validate(need(is.null(r$error), r$error))
+    df <- ifelse(is.na(r$df), 1, r$df)
+    plot_ht_distribution(r$method, df, r$stat, r$alpha, r$alternative, r$crit_left, r$crit_right)
+  })
+  output$L4_plot_note <- renderUI({
+    r <- L4_result()
+    if (is.null(r)) return(div(class="teaching-box", p("Choose μ₀, H₁, α, then click Run Test.")))
+    if (!is.null(r$error)) return(div(class="quiz-incorrect", r$error))
+    div(class="teaching-box", p(strong("Red = α region"), " | ", strong("Blue = p-value region")))
+  })
+  output$L4_hypotheses <- renderUI({
+    r <- L4_result()
+    if (is.null(r) || !is.null(r$error)) return(div(class="teaching-box", p("Run the test to see hypotheses.")))
+    H1 <- switch(r$alternative,
+                 "two.sided" = paste0("H₁: μ ≠ ", r$mu0),
+                 "greater"   = paste0("H₁: μ > ", r$mu0),
+                 "less"      = paste0("H₁: μ < ", r$mu0))
+    div(class="teaching-box",
+        h5("Hypotheses"),
+        p(strong(paste0("H₀: μ = ", r$mu0))),
+        p(strong(H1)))
+  })
+  output$L4_interpretation <- renderUI({
+    r <- L4_result()
+    if (is.null(r) || !is.null(r$error)) return(NULL)
+    pv_txt <- ifelse(r$pval < 0.001, "<0.001", format(round(r$pval, 4), nsmall = 4))
+    div(class="teaching-box",
+        h5("Interpretation"),
+        p("If H₀ were true, probability of data this extreme is p = ", strong(pv_txt), "."),
+        p("At α = ", strong(r$alpha), ", we ", strong(r$decision), "."))
+  })
+  
+  observeEvent(input$check_quiz_L4, {
+    output$quiz_feedback_L4 <- renderUI({
+      qs <- list(input$L4q1, input$L4q2, input$L4q3, input$L4q4)
+      if (any(sapply(qs, function(z) is.null(z) || z == ""))) return(div(class="quiz-incorrect", "Please answer all 4 questions."))
+      correct <- c(L4q1="a", L4q2="b", L4q3="b", L4q4="a")
+      ans <- c(L4q1=input$L4q1, L4q2=input$L4q2, L4q3=input$L4q3, L4q4=input$L4q4)
+      score <- sum(ans == correct)
+      if (score == 4) div(class="quiz-correct", strong("Excellent ✅  Score: 4/4"))
+      else div(class="quiz-incorrect",
+               strong(paste0("Not yet ❌  Score: ", score, "/4")),
+               tags$ul(
+                 tags$li("H₀ contains an equals sign."),
+                 tags$li("α is Type I error risk."),
+                 tags$li("p-value is conditional on H₀."),
+                 tags$li("If p < α, reject H₀.")
+               ))
+    })
+  })
+  
+  # =============================================================================
+  # Outputs: Level 5
+  # =============================================================================
+  output$L5_m_xbar <- renderUI({ r <- L5_result(); metric_card("x̄", if (is.null(r) || !is.null(r$error)) "—" else round(r$xbar, 4), "sample mean") })
+  output$L5_m_mu0  <- renderUI({ r <- L5_result(); metric_card("μ₀", if (is.null(r) || !is.null(r$error)) "—" else round(r$mu0, 4), "claim") })
+  output$L5_m_alpha <- renderUI({
+    r <- L5_result()
+    metric_card("α", if (is.null(r) || !is.null(r$error)) "—" else as.character(r$alpha), "significance",
+                icon = info_icon("α controls Type I error (false alarm)."))
+  })
+  output$L5_m_method <- renderUI({
+    r <- L5_result()
+    if (is.null(r) || !is.null(r$error)) return(metric_card("Test", "—", "z or t"))
+    if (r$method == "z") metric_card("Test", "z", "σ known") else metric_card("Test", "t", paste0("df=", r$df))
+  })
+  output$L5_m_se <- renderUI({
+    r <- L5_result()
+    metric_card("SE", if (is.null(r) || !is.null(r$error)) "—" else round(r$se, 6), "standard error",
+                icon = info_icon("SE is the estimated SD of x̄."))
+  })
+  output$L5_m_stat <- renderUI({ r <- L5_result(); metric_card("Test stat", if (is.null(r) || !is.null(r$error)) "—" else round(r$stat, 4), "(x̄−μ₀)/SE") })
+  output$L5_m_p <- renderUI({
+    r <- L5_result()
+    metric_card("p-value", if (is.null(r) || !is.null(r$error)) "—" else ifelse(r$pval < 0.001, "<0.001", round(r$pval, 4)),
+                "evidence vs H₀", icon = info_icon("p-value = P(data this extreme | H₀ true)."))
+  })
+  output$L5_m_crit <- renderUI({
+    r <- L5_result()
+    if (is.null(r) || !is.null(r$error)) return(metric_card("Critical", "—", "cutoff(s)"))
+    if (r$alternative == "two.sided") metric_card("Critical", paste0("[", round(r$crit_left, 3), ", ", round(r$crit_right, 3), "]"), "reject outside")
+    else if (r$alternative == "greater") metric_card("Critical", round(r$crit_right, 3), "reject if stat > crit")
+    else metric_card("Critical", round(r$crit_left, 3), "reject if stat < crit")
+  })
+  output$L5_m_decisions <- renderUI({
+    r <- L5_result()
+    if (is.null(r) || !is.null(r$error)) return(metric_card("Decisions", "—", "p-value & critical"))
+    metric_card("Decisions", paste0("p: ", r$decision_p, " | cv: ", r$decision_cv), "both methods")
+  })
+  output$L5_plot <- renderPlot({
+    r <- L5_result(); req(r); validate(need(is.null(r$error), r$error))
+    df <- ifelse(is.na(r$df), 1, r$df)
+    plot_ht_distribution(r$method, df, r$stat, r$alpha, r$alternative, r$crit_left, r$crit_right)
+  })
+  output$L5_plot_note <- renderUI({
+    r <- L5_result()
+    if (is.null(r)) return(div(class="teaching-box", p("Click Run Full Test.")))
+    if (!is.null(r$error)) return(div(class="quiz-incorrect", r$error))
+    div(class="teaching-box", p("Red = rejection region(s) α | Blue = p-value area"))
+  })
+  output$L5_steps <- renderUI({
+    r <- L5_result()
+    if (is.null(r) || !is.null(r$error)) return(div(class="teaching-box", p("Run the test to see steps.")))
+    pv_txt <- ifelse(r$pval < 0.001, "<0.001", format(round(r$pval, 4), nsmall = 4))
+    div(class="teaching-box",
+        tags$ol(
+          tags$li(p("Choose α = ", r$alpha)),
+          tags$li(p("SE = ", round(r$se, 6))),
+          tags$li(p("Test statistic = ", round(r$stat, 4))),
+          tags$li(p("p-value = ", pv_txt)),
+          tags$li(p("Decision: ", strong(r$decision_p)))
+        ))
+  })
+  output$L5_conclusion <- renderUI({
+    r <- L5_result()
+    if (is.null(r) || !is.null(r$error)) return(NULL)
+    pv_txt <- ifelse(r$pval < 0.001, "<0.001", format(round(r$pval, 4), nsmall = 4))
+    alt_text <- switch(r$alternative, "two.sided"="different from", "greater"="greater than", "less"="less than")
+    div(class="teaching-box",
+        h5("Conclusion"),
+        p(strong(r$context)),
+        p("At α = ", strong(r$alpha), ", p = ", strong(pv_txt), " → ", strong(r$decision_p), "."),
+        p("So we have ", ifelse(r$decision_p=="Reject H₀", strong("evidence"), strong("not enough evidence")),
+          " that μ is ", strong(alt_text), " μ₀."))
+  })
+  output$L5_ci_equiv <- renderUI({
+    r <- L5_result()
+    if (is.null(r) || !is.null(r$error)) return(div(class="teaching-box", p("Run test; turn on CI equivalence if needed.")))
+    if (!isTRUE(input$show_ci_equiv)) return(div(class="teaching-box", p("CI equivalence is off.")))
+    if (r$alternative != "two.sided") return(div(class="teaching-box", p("Two-sided CI equivalence shown only for two-tailed tests.")))
+    if (is.null(r$ci_equiv)) return(NULL)
+    ci <- r$ci_equiv$ci
+    conf <- r$ci_equiv$conf
+    excludes <- r$ci_equiv$excludes
+    div(class="teaching-box",
+        h5("CI equivalence"),
+        p(round(100*conf), "% CI = [", round(ci$lower, 4), ", ", round(ci$upper, 4), "]"),
+        p("μ₀ = ", r$mu0, " → ", ifelse(excludes, strong("Reject H₀"), strong("Fail to reject H₀"))))
+  })
+  
+  observeEvent(input$check_quiz_L5, {
+    output$quiz_feedback_L5 <- renderUI({
+      qs <- list(input$L5q1, input$L5q2, input$L5q3, input$L5q4)
+      if (any(sapply(qs, function(z) is.null(z) || z == ""))) return(div(class="quiz-incorrect", "Please answer all 4 questions."))
+      correct <- c(L5q1="a", L5q2="b", L5q3="a", L5q4="b")
+      ans <- c(L5q1=input$L5q1, L5q2=input$L5q2, L5q3=input$L5q3, L5q4=input$L5q4)
+      score <- sum(ans == correct)
+      if (score == 4) div(class="quiz-correct", strong("Excellent ✅  Score: 4/4"))
+      else div(class="quiz-incorrect",
+               strong(paste0("Not yet ❌  Score: ", score, "/4")),
+               tags$ul(
+                 tags$li("If p < α → Reject H₀."),
+                 tags$li("We do not “accept H₀”; we fail to reject."),
+                 tags$li("Two-tailed rejection depends on |stat| being large."),
+                 tags$li("Significant means evidence against H₀, not necessarily practical importance.")
+               ))
+    })
+  })
+  
+  # =============================================================================
+  # Outputs: Level 6
+  # =============================================================================
+  output$L6_m_mu0 <- renderUI({ r <- L6_result(); metric_card("μ₀", if (is.null(r)) "—" else round(r$mu0, 4), "baseline") })
+  output$L6_m_mu1 <- renderUI({ r <- L6_result(); metric_card("μ₁", if (is.null(r)) "—" else round(r$mu1, 4), "true under H₁") })
+  output$L6_m_effect <- renderUI({ r <- L6_result(); metric_card("Effect", if (is.null(r)) "—" else round(r$effect, 4), "μ₁ − μ₀") })
+  output$L6_m_sigma <- renderUI({ r <- L6_result(); metric_card("σ", if (is.null(r)) "—" else round(r$sigma, 4), "planning SD") })
+  
+  output$L6_m_alpha <- renderUI({
+    r <- L6_result()
+    metric_card("α", if (is.null(r)) "—" else round(r$alpha, 4), "Type I error", icon = info_icon("Type I error risk."))
+  })
+  output$L6_m_beta  <- renderUI({
+    r <- L6_result()
+    metric_card("β", if (is.null(r)) "—" else round(r$beta, 4), "Type II error", icon = info_icon("Miss risk when H₁ is true."))
+  })
+  output$L6_m_power <- renderUI({
+    r <- L6_result()
+    metric_card("Power", if (is.null(r)) "—" else round(r$power, 4), "1 − β", icon = info_icon("Probability of detecting a real effect."))
+  })
+  output$L6_m_delta <- renderUI({ r <- L6_result(); metric_card("δ", if (is.null(r)) "—" else round(r$delta, 3), "standardized shift") })
+  
+  output$L6_m_crit <- renderUI({
+    r <- L6_result()
+    if (is.null(r)) return(metric_card("Critical", "—", "z cutoffs"))
+    if (r$alternative == "two.sided") metric_card("Critical", paste0("[", round(r$crit_left, 3), ", ", round(r$crit_right, 3), "]"), "reject outside")
+    else if (r$alternative == "greater") metric_card("Critical", round(r$crit_right, 3), "reject if z > crit")
+    else metric_card("Critical", round(r$crit_left, 3), "reject if z < crit")
+  })
+  
+  output$L6_m_nreq <- renderUI({
+    r <- L6_result()
+    if (is.null(r)) return(metric_card("n (target)", "—", "for desired power"))
+    nreq <- r$n_req
+    if (is.infinite(nreq)) metric_card("n (target)", "∞", "effect = 0")
+    else metric_card("n (target)", as.character(nreq), paste0("power≈", round(r$power_target, 2)))
+  })
+  
+  output$L6_overlap_plot <- renderPlot({
+    r <- L6_result(); req(r)
+    plot_power_overlap(delta = r$delta, alpha = r$alpha, alternative = r$alternative)
+  })
+  
+  output$L6_overlap_note <- renderUI({
+    r <- L6_result()
+    if (is.null(r)) return(div(class="teaching-box", p("Set μ₀, μ₁, σ, n, α and click Compute Power.")))
+    dir_ok <- TRUE
+    if (r$alternative == "greater" && r$effect <= 0) dir_ok <- FALSE
+    if (r$alternative == "less" && r$effect >= 0) dir_ok <- FALSE
+    
+    div(class="teaching-box",
+        h5("How to interpret"),
+        p(strong("Red under H₀"), " = α (false alarm risk)."),
+        p(strong("Yellow under H₁"), " = β (miss risk)."),
+        p(strong("Green under H₁"), " = power (detecting a real effect)."),
+        if (!dir_ok) p(strong("Warning:"), " Your μ₁ is not in the direction of H₁, so power will be low.")
+    )
+  })
+  
+  output$L6_power_curve <- renderPlot({
+    r <- L6_result(); req(r)
+    plot_power_curve(r$mu0, r$mu1, r$sigma, r$alpha, r$alternative, n_now = r$n, n_max = 400)
+  })
+  
+  output$L6_power_note <- renderUI({
+    r <- L6_result()
+    if (is.null(r)) return(NULL)
+    div(class="teaching-box",
+        h5("Planning rule"),
+        p("If power is too low, you usually increase n, increase effect size (if possible), or accept a larger α."),
+        p("Your approximate target n is shown in the metrics."))
+  })
+  
+  output$L6_matrix <- renderUI({
+    div(class="teaching-box",
+        h5("2×2 decision matrix"),
+        tags$pre(
+          "                Reality
+           H₀ true     H₁ true
+Reject H₀    Type I      Correct (Power)
+Fail to
+reject H₀    Correct     Type II (β)"
+        ),
+        p("α controls the Type I error risk. Power (1−β) measures how often you detect a true effect.")
+    )
+  })
+  
+  observeEvent(input$check_quiz_L6, {
+    output$quiz_feedback_L6 <- renderUI({
+      qs <- list(input$L6q1, input$L6q2, input$L6q3)
+      if (any(sapply(qs, function(z) is.null(z) || z == ""))) return(div(class="quiz-incorrect", "Please answer all 3 questions."))
+      correct <- c(L6q1="a", L6q2="a", L6q3="a")
+      ans <- c(L6q1=input$L6q1, L6q2=input$L6q2, L6q3=input$L6q3)
+      score <- sum(ans == correct)
+      if (score == 3) div(class="quiz-correct", strong("Excellent ✅  Score: 3/3"))
+      else div(class="quiz-incorrect",
+               strong(paste0("Not yet ❌  Score: ", score, "/3")),
+               tags$ul(
+                 tags$li("Type I error = reject H₀ when H₀ is true."),
+                 tags$li("More n → higher power (usually)."),
+                 tags$li("Smaller α (more strict) → lower power unless n increases.")
+               ))
+    })
+  })
+}
+
+shinyApp(ui, server)
