@@ -1,5 +1,5 @@
 # =============================================================================
-# 📊 Statistical Inference Teaching App
+# 📊 Statistical Inference Learning System
 # ✅ Levels 1–6 (with quizzes for Levels 2–5)
 # ✅ Download Report (PDF) + Download Data (CSV)
 # ✅ ⓘ tooltips for key technical terms (SE, α, p-value, power)
@@ -589,8 +589,8 @@ ui <- fluidPage(
   ),
   
   div(class = "header",
-      h1("📊 Statistical Inference Teaching App", style = "margin:0; font-weight: 900;"),
-      h4("Progressive learning: Level 1 → 2 → 3 → 4 → 5 → 6",
+      h1("📊 Statistical Inference Learning System", style = "margin:0; font-weight: 900;"),
+      h4("Select the level on the left → the right side updates",
          style="margin: 10px 0 0 0; opacity: 0.95; font-weight: 400;")
   ),
   
@@ -632,14 +632,26 @@ ui <- fluidPage(
       # --- Level 1 controls ---
       conditionalPanel(
         condition = "input.level == 'L1'",
-        fluidRow(
-          column(4, actionButton("draw1", "Draw 1", class = "btn-primary")),
-          column(4, actionButton("draw10", "Draw 10", class = "btn-info")),
-          column(4, actionButton("draw100", "Draw 100", class = "btn-success"))
-        ),
-        actionButton("reset_L1", "Reset Level 1", class = "btn-warning"),
-        hr(),
-        tags$small("Tip: Changing n resets Level 1 samples.")
+        conditionalPanel(
+          condition = "input.level == 'L1'",
+          
+          div(
+            style = "display:flex; flex-wrap:wrap; gap:10px; margin-top:10px;",
+            actionButton("draw1",   "Draw 1",   class = "btn btn-primary"),
+            actionButton("draw10",  "Draw 10",  class = "btn btn-info"),
+            actionButton("draw100", "Draw 100", class = "btn btn-success")
+          ),
+          
+          div(
+            style = "margin-top:10px;",
+            actionButton("reset_L1", "Reset Level 1",
+                         class = "btn btn-warning", style = "width:100%;")
+          ),
+          
+          hr(),
+          tags$small("Tip: Changing n resets Level 1 samples.")
+        )
+        
       ),
       
       # --- Level 2 controls ---
@@ -857,8 +869,15 @@ ui <- fluidPage(
       hr(),
       h5("⬇️ Downloads"),
       tags$small("Downloads use the currently selected level and latest computed results."),
-      downloadButton("download_report", "Download Report (PDF)", class = "btn btn-success"),
-      downloadButton("download_data", "Download Data (CSV)", class = "btn btn-info")
+      div(style="margin-top:8px;",
+          downloadButton("download_report", "Download Report (PDF)",
+                         class="btn btn-success", style="width:100%;")
+      ),
+      div(style="margin-top:8px;",
+          downloadButton("download_data", "Download Data (CSV)",
+                         class="btn btn-info", style="width:100%;")
+      )
+      
     ),
     
     mainPanel(
@@ -885,7 +904,7 @@ ui <- fluidPage(
             tags$pre("SE = σ / √n   (if σ known)\nSE ≈ s / √n   (real world: estimate σ using s)")
         ),
         div(class="teaching-box",
-            h5("💡 Central Limit Theorem (preview)"),
+            h5("💡 Central Limit Theorem"),
             p("Even if the population is skewed, the sampling distribution of x̄ becomes more bell-shaped when n is large (often n ≥ 30).")
         ),
         div(class="plot-container",
@@ -1621,7 +1640,7 @@ server <- function(input, output, session) {
       
       # header page
       pdf_text_page(
-        "Statistical Inference Teaching App — Report",
+        "Statistical InferenceLearning System — Report",
         c(
           paste0("Date: ", format(Sys.time(), "%Y-%m-%d %H:%M:%S")),
           paste0("Selected level: ", lvl),
